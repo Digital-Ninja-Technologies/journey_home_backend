@@ -457,47 +457,84 @@ export class PaymentService {
     // Successful payments are immutable here: a later reversal suspends coverage and updates plan and payment status
     if (payment.status === PaymentStatus.SUCCESSFUL) {
       if (status === "reversed") {
-        await this.repository.updatePayment(payment._id, {
-          $set: {
-            status: PaymentStatus.FAILED,
-            failureMessage: providerData.gateway_response || "Payment was reversed by provider",
-            "metadata.providerReversal": {
-              detectedAt: new Date(),
-              status,
-              gatewayResponse: providerData.gateway_response,
-            },
-          },
-        });
-
-        // Deduct from total contributed amount and set coverage status under review
         const session = await mongoose.startSession();
+        let contributionAdjustmentApplied = false;
+        let reconciliationRequired = false;
         try {
           await session.withTransaction(async () => {
-            await Plan.updateOne(
-              { _id: payment.plan },
+            contributionAdjustmentApplied = false;
+            reconciliationRequired = false;
+            const current = await this.repository.findCurrentPayment(payment._id, session);
+            if (!current || current.status !== PaymentStatus.SUCCESSFUL) return;
+
+            const plan = await this.repository.findPlanById(current.plan, session);
+            if (plan && plan.totalContributedAmount >= current.amount) {
+              const adjusted = await Plan.updateOne(
+                {
+                  _id: current.plan,
+                  totalContributedAmount: { $gte: current.amount },
+                },
+                {
+                  $inc: { totalContributedAmount: -current.amount },
+                  $set: { coverageStatus: CoverageStatus.UNDER_REVIEW },
+                },
+                { session },
+              ).exec();
+              contributionAdjustmentApplied = adjusted.modifiedCount === 1;
+            }
+
+            if (plan && !contributionAdjustmentApplied) {
+              await Plan.updateOne(
+                { _id: current.plan },
+                { $set: { coverageStatus: CoverageStatus.UNDER_REVIEW } },
+                { session },
+              ).exec();
+            }
+
+            reconciliationRequired = !contributionAdjustmentApplied;
+            await Payment.updateOne(
+              { _id: current._id, status: PaymentStatus.SUCCESSFUL },
               {
-                $inc: { totalContributedAmount: -payment.amount },
                 $set: {
-                  coverageStatus: CoverageStatus.UNDER_REVIEW,
+                  status: PaymentStatus.FAILED,
+                  failureMessage: providerData.gateway_response || "Payment was reversed by provider",
+                  "metadata.providerReversal": {
+                    detectedAt: new Date(),
+                    status,
+                    gatewayResponse: providerData.gateway_response,
+                    contributionAdjustmentApplied,
+                    ...(reconciliationRequired
+                      ? { reconciliationRequired: true }
+                      : {}),
+                  },
+                  ...(reconciliationRequired
+                    ? {
+                        "metadata.manualReconciliationRequired": true,
+                        "metadata.reconciliationReason": "reversal_contribution_adjustment_failed",
+                      }
+                    : {}),
                 },
               },
               { session },
-            );
+            ).exec();
           });
         } finally {
           await session.endSession();
         }
 
-        logger.error(
-          {
-            paymentId: payment._id.toString(),
-            reference: providerData.reference,
-            amount: payment.amount,
-          },
-          "Paystack reversed a previously successful payment; deducted contributed amount and marked plan under review",
-        );
+        if (reconciliationRequired) {
+          logger.error(
+            { paymentId: payment._id.toString(), reference: providerData.reference, amount: payment.amount },
+            "Paystack reversal was recorded but the plan contribution could not be safely deducted; manual reconciliation is required",
+          );
+        } else if (contributionAdjustmentApplied) {
+          logger.error(
+            { paymentId: payment._id.toString(), reference: providerData.reference, amount: payment.amount },
+            "Paystack reversal was recorded and the plan contribution was deducted",
+          );
+        }
       }
-      return payment;
+      return (await this.repository.findById(payment._id)) || payment;
     }
     if (nonFinal) {
       // Pending-like statuses update provider details without applying plan contributions or emitting final notifications.
@@ -1359,16 +1396,12 @@ export class PaymentService {
       typeof providerData.subscription_code === "string"
         ? providerData.subscription_code
         : undefined;
-    const verifiedPlanCode =
-      providerData.plan && typeof providerData.plan === "object"
-        ? providerData.plan.plan_code
-        : undefined;
     if (
-      verifiedCode !== subscription.providerSubscriptionCode &&
-      verifiedPlanCode !== subscription.providerPlanCode
+      !subscription.providerSubscriptionCode ||
+      verifiedCode !== subscription.providerSubscriptionCode
     ) {
       throw new BadRequestError(
-        "Verified charge does not identify the linked recurring subscription; reconciliation is required",
+        "Verified charge does not identify the exact linked recurring subscription; reconciliation is required",
       );
     }
     await this.createAndApplyRecurring(providerData, subscription);

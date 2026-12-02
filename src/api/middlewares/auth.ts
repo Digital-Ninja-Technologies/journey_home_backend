@@ -1,9 +1,13 @@
 import { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
+import jwt, { TokenExpiredError } from "jsonwebtoken";
+import { Types } from "mongoose";
 import { env } from "../../config/application";
 import { User } from "../../modules/auth/models/auth.model";
 import { UserRole } from "../../modules/auth/models/auth.model";
 import { logger } from "../../common/logger/logger";
+import { verifyRefreshToken } from "../../common/utils/jwt";
+import { issueAccessToken, isActiveRefreshSession } from "../../common/utils/auth-session";
+import { refreshCookieName, setRefreshCookie } from "../../common/utils/auth-cookie";
 
 // Extend Express Request to include user
 declare global {
@@ -24,6 +28,16 @@ export interface TokenPayload {
   email: string;
   role: UserRole;
   isSuperAdmin?: boolean;
+  tokenVersion?: number;
+}
+
+interface AuthenticatedUser {
+  _id: Types.ObjectId;
+  role: UserRole;
+  email: string;
+  isSuperAdmin: boolean;
+  isEmailVerified: boolean;
+  tokenVersion?: number;
 }
 
 export async function authRequired(
@@ -51,13 +65,45 @@ export async function authRequired(
   }
 
   try {
-    const decoded = jwt.verify(token, env.JWT_SECRET) as TokenPayload;
+    let decoded: TokenPayload;
+    let user: AuthenticatedUser | null;
+    try {
+      decoded = jwt.verify(token, env.JWT_SECRET) as TokenPayload;
+      user = await User.findById(decoded.userId)
+        .select("_id role email isSuperAdmin isEmailVerified tokenVersion")
+        .lean();
+    } catch (error) {
+      if (!(error instanceof TokenExpiredError)) throw error;
+      const refreshToken = req.cookies?.[refreshCookieName];
+      if (typeof refreshToken !== "string") throw error;
 
-    const user = await User.findById(decoded.userId)
-      .select("_id role email isSuperAdmin isEmailVerified")
-      .lean();
+      const refresh = verifyRefreshToken(refreshToken);
+      if (refresh.tokenType !== "refresh") throw error;
+      user = await User.findById(refresh.userId)
+        .select("_id role email isSuperAdmin isEmailVerified tokenVersion")
+        .lean();
+      if (
+        !user ||
+        (refresh.tokenVersion ?? 0) !== (user.tokenVersion || 0) ||
+        !(await isActiveRefreshSession(user._id, refreshToken))
+      ) throw error;
+
+      decoded = {
+        userId: user._id.toString(),
+        email: user.email,
+        role: user.role,
+        tokenVersion: user.tokenVersion || 0,
+      };
+      setRefreshCookie(res, refreshToken);
+      res.setHeader("X-Access-Token", issueAccessToken(user));
+    }
+
     if (!user) {
       res.status(401).json({ success: false, message: "User not found" });
+      return;
+    }
+    if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion || 0)) {
+      res.status(401).json({ success: false, message: "Session expired; please log in again" });
       return;
     }
     if (user.isEmailVerified === false) {

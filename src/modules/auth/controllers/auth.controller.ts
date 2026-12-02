@@ -3,6 +3,7 @@ import { AuthService } from '../services/auth.service';
 import { successResponse } from '../../../common/response/success-response';
 import { BadRequestError } from '@/common/errors/BadRequestError';
 import { parsePageOptions, queryString } from "../../../common/utils/pagination";
+import { setRefreshCookie } from "../../../common/utils/auth-cookie";
 
 export class AuthController {
   private authService: AuthService;
@@ -15,7 +16,9 @@ export class AuthController {
     try {
       const { email, password } = req.body;
       const result = await this.authService.login({ email, password });
-      successResponse(res, 'Login successful', result, 200);
+      setRefreshCookie(res, result.refreshToken);
+      const { refreshToken: _refreshToken, ...response } = result;
+      successResponse(res, 'Login successful', response, 200);
     } catch (error) {
       next(error);
     }

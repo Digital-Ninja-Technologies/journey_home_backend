@@ -8,7 +8,7 @@ import { env } from "../../config/application";
 
 export function generateAccessToken(payload: JwtPayload) {
   return jwt.sign(payload, env.JWT_SECRET, {
-    expiresIn: "1d",
+    expiresIn: "1h",
   });
 }
 
@@ -25,9 +25,9 @@ export function verifyRefreshToken(token: string) {
     env.JWT_REFRESH_SECRET,
   ) as {
     userId: string;
-
     email: string;
-
     role: string;
+    tokenVersion?: number;
+    tokenType?: string;
   };
 }

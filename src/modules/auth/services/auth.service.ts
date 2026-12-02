@@ -15,7 +15,7 @@ import { ConflictError } from "../../../common/errors/ConflictError";
 import { ForbiddenError } from "../../../common/errors/ForbiddenError";
 import { BadRequestError } from "../../../common/errors/BadRequestError";
 import { comparePassword, hashPassword } from "../../../common/utils/password";
-import { generateAccessToken } from "../../../common/utils/jwt";
+import { createRefreshSession, issueAccessToken } from "../../../common/utils/auth-session";
 import { IUser, UserRole } from "../models/auth.model";
 import { createHash, randomBytes } from "crypto";
 import { env } from "../../../config/application";
@@ -37,17 +37,13 @@ export class AuthService {
   }
 
   // Build the requested result.
-  private buildAuthResponse(user: IUser): AuthResponseDto {
+  private async buildAuthResponse(user: IUser): Promise<AuthResponseDto> {
     const isSuperAdmin = Boolean(
       user.isSuperAdmin || user.role === UserRole.SUPER_ADMIN,
     );
     // Stores the result of generateAccessToken in token.
-    const token = generateAccessToken({
-      userId: user._id.toString(),
-      email: user.email,
-      role: user.role,
-      isSuperAdmin,
-    });
+    const token = issueAccessToken(user);
+    const refreshToken = await createRefreshSession(user);
 
     return {
       user: {
@@ -58,6 +54,7 @@ export class AuthService {
         isSuperAdmin,
       },
       token,
+      refreshToken,
     };
   }
 
@@ -196,7 +193,10 @@ export class AuthService {
 
     const newPasswordHash = await hashPassword(dto.newPassword);
 
-    await this.userRepo.update(userId, { passwordHash: newPasswordHash });
+    await this.userRepo.update(userId, {
+      passwordHash: newPasswordHash,
+      tokenVersion: (user.tokenVersion || 0) + 1,
+    });
 
     return {
       message: "Password changed successfully",
@@ -327,6 +327,7 @@ export class AuthService {
     if (!user)
       throw new BadRequestError("Password reset link is invalid or expired");
     user.passwordHash = await hashPassword(newPassword);
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
     user.passwordResetTokenHash = undefined;
     user.passwordResetExpiresAt = undefined;
     await user.save();

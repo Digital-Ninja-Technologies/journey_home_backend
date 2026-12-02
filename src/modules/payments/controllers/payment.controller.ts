@@ -10,6 +10,8 @@ import { PaymentPurpose, PaymentStatus } from "../models/payment.model";
 import { PaystackEvent } from "../models/paystack-event.model";
 import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
 import { logger } from "../../../common/logger/logger";
+import { UnauthorizedError } from "../../../common/errors/UnauthorizedError";
+import { BadRequestError } from "../../../common/errors/BadRequestError";
 
 export class PaymentController {
   private service = new PaymentService();
@@ -107,14 +109,14 @@ export class PaymentController {
         { event, reference, error: message },
         "WEBHOOK_REJECTED: Webhook processing failed at the front door",
       );
-      // Return 401/400 for client/signature issues (so attackers or bad payloads don't get retried indefinitely)
-      // but rethrow/return 500 on transient database or infrastructure failures so Paystack retries dropped webhooks
-      if (
-        message.includes("signature") ||
-        message.includes("Invalid Paystack") ||
-        message.includes("payload")
-      ) {
-        res.status(200).json({ success: true, message: "Webhook acknowledged" });
+      // Never acknowledge a webhook that was not durably accepted. Non-2xx responses
+      // let Paystack retry legitimate deliveries during transient configuration or DB issues.
+      if (error instanceof UnauthorizedError) {
+        res.status(401).json({ success: false, message: "Invalid webhook signature" });
+        return;
+      }
+      if (error instanceof BadRequestError) {
+        res.status(400).json({ success: false, message: "Invalid webhook payload" });
         return;
       }
       // For database / transient server crashes, return 500 to let Paystack retry

@@ -15,6 +15,7 @@ export interface IUser extends Document {
   name: string;
   phoneNumber?: string;
   isEmailVerified: boolean;
+  tokenVersion: number;
   emailVerificationTokenHash?: string;
   emailVerificationExpiresAt?: Date;
   passwordResetTokenHash?: string;
@@ -47,6 +48,9 @@ const UserSchema = new Schema<IUser>(
       type: Boolean,
       default: false,
     },
+
+    // Incremented after credential changes to invalidate every issued access and refresh token.
+    tokenVersion: { type: Number, required: true, default: 0 },
 
     name: { type: String, required: true, trim: true },
     phoneNumber: { type: String, trim: true, maxlength: 30 },
