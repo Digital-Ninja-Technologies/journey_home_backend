@@ -11,7 +11,6 @@ import { PaystackEvent } from "../models/paystack-event.model";
 import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
 import { logger } from "../../../common/logger/logger";
 import { UnauthorizedError } from "../../../common/errors/UnauthorizedError";
-import { BadRequestError } from "../../../common/errors/BadRequestError";
 
 export class PaymentController {
   private service = new PaymentService();

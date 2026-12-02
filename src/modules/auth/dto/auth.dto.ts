@@ -48,8 +48,6 @@ export interface AuthResponseDto {
     isSuperAdmin?: boolean;
   };
   token: string;
-  /** Internal login value; the controller sends this only as an HttpOnly cookie. */
-  refreshToken: string;
 }
 
 export interface JwtPayload {
@@ -58,6 +56,4 @@ export interface JwtPayload {
   role: string;
   isSuperAdmin?: boolean;
   tokenVersion?: number;
-  tokenType?: "refresh";
-  jti?: string;
 }

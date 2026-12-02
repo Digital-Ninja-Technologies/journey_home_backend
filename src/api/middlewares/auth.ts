@@ -1,13 +1,10 @@
 import { Request, Response, NextFunction } from "express";
-import jwt, { TokenExpiredError } from "jsonwebtoken";
+import jwt from "jsonwebtoken";
 import { Types } from "mongoose";
 import { env } from "../../config/application";
 import { User } from "../../modules/auth/models/auth.model";
 import { UserRole } from "../../modules/auth/models/auth.model";
 import { logger } from "../../common/logger/logger";
-import { verifyRefreshToken } from "../../common/utils/jwt";
-import { issueAccessToken, isActiveRefreshSession } from "../../common/utils/auth-session";
-import { refreshCookieName, setRefreshCookie } from "../../common/utils/auth-cookie";
 
 // Extend Express Request to include user
 declare global {
@@ -65,38 +62,10 @@ export async function authRequired(
   }
 
   try {
-    let decoded: TokenPayload;
-    let user: AuthenticatedUser | null;
-    try {
-      decoded = jwt.verify(token, env.JWT_SECRET) as TokenPayload;
-      user = await User.findById(decoded.userId)
-        .select("_id role email isSuperAdmin isEmailVerified tokenVersion")
-        .lean();
-    } catch (error) {
-      if (!(error instanceof TokenExpiredError)) throw error;
-      const refreshToken = req.cookies?.[refreshCookieName];
-      if (typeof refreshToken !== "string") throw error;
-
-      const refresh = verifyRefreshToken(refreshToken);
-      if (refresh.tokenType !== "refresh") throw error;
-      user = await User.findById(refresh.userId)
-        .select("_id role email isSuperAdmin isEmailVerified tokenVersion")
-        .lean();
-      if (
-        !user ||
-        (refresh.tokenVersion ?? 0) !== (user.tokenVersion || 0) ||
-        !(await isActiveRefreshSession(user._id, refreshToken))
-      ) throw error;
-
-      decoded = {
-        userId: user._id.toString(),
-        email: user.email,
-        role: user.role,
-        tokenVersion: user.tokenVersion || 0,
-      };
-      setRefreshCookie(res, refreshToken);
-      res.setHeader("X-Access-Token", issueAccessToken(user));
-    }
+    const decoded = jwt.verify(token, env.JWT_SECRET) as TokenPayload;
+    const user: AuthenticatedUser | null = await User.findById(decoded.userId)
+      .select("_id role email isSuperAdmin isEmailVerified tokenVersion")
+      .lean();
 
     if (!user) {
       res.status(401).json({ success: false, message: "User not found" });

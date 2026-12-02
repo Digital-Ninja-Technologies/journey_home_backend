@@ -2148,7 +2148,6 @@ APP_PORT=2041
 NODE_ENV=development
 MONGODB_URI=mongodb+srv://...
 JWT_SECRET=change-me
-JWT_REFRESH_SECRET=change-me-too
 
 PAYSTACK_SECRET_KEY=sk_test_xxx
 # Timestamped webhook signing secrets from Paystack. Supports key rotation:

@@ -49,7 +49,7 @@ const UserSchema = new Schema<IUser>(
       default: false,
     },
 
-    // Incremented after credential changes to invalidate every issued access and refresh token.
+    // Incremented after credential changes to invalidate previously issued access tokens.
     tokenVersion: { type: Number, required: true, default: 0 },
 
     name: { type: String, required: true, trim: true },

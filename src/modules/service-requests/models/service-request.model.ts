@@ -1,5 +1,5 @@
 import mongoose, { Document, Schema, Types } from "mongoose";
-import { ICoveredPerson } from "../../plans/models/plan.model";
+import { ICoveredPerson, PlanStatus } from "../../plans/models/plan.model";
 
 export enum ServiceRequestStatus {
   SUBMITTED = "Submitted",
@@ -28,6 +28,7 @@ export enum ServiceDocumentStatus {
 export interface IServiceRequest extends Document {
   owner: Types.ObjectId;
   plan: Types.ObjectId;
+  planStatusBeforeRequest?: PlanStatus;
   coveredPersonSnapshot: ICoveredPerson;
   dateOfDeath: Date;
   serviceLocation: string;
@@ -93,6 +94,12 @@ const ServiceRequestSchema = new Schema<IServiceRequest>(
       required: true,
       index: true,
     },
+
+    planStatusBeforeRequest: {
+      type: String,
+      enum: Object.values(PlanStatus),
+      select: false,
+    },
     coveredPersonSnapshot: {
       type: CoveredPersonSnapshotSchema,
       required: true,
@@ -121,7 +128,15 @@ const ServiceRequestSchema = new Schema<IServiceRequest>(
     resubmittedAt: { type: Date },
     reviewedBy: { type: Schema.Types.ObjectId, ref: "User" },
   },
-  { timestamps: true },
+  {
+    timestamps: true,
+    toJSON: {
+      transform: (_document, result) => {
+        delete result.planStatusBeforeRequest;
+        return result;
+      },
+    },
+  },
 );
 
 ServiceRequestSchema.index({ owner: 1, createdAt: -1 });

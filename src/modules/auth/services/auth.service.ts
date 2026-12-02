@@ -15,7 +15,7 @@ import { ConflictError } from "../../../common/errors/ConflictError";
 import { ForbiddenError } from "../../../common/errors/ForbiddenError";
 import { BadRequestError } from "../../../common/errors/BadRequestError";
 import { comparePassword, hashPassword } from "../../../common/utils/password";
-import { createRefreshSession, issueAccessToken } from "../../../common/utils/auth-session";
+import { generateAccessToken } from "../../../common/utils/jwt";
 import { IUser, UserRole } from "../models/auth.model";
 import { createHash, randomBytes } from "crypto";
 import { env } from "../../../config/application";
@@ -42,8 +42,13 @@ export class AuthService {
       user.isSuperAdmin || user.role === UserRole.SUPER_ADMIN,
     );
     // Stores the result of generateAccessToken in token.
-    const token = issueAccessToken(user);
-    const refreshToken = await createRefreshSession(user);
+    const token = generateAccessToken({
+      userId: user._id.toString(),
+      email: user.email,
+      role: user.role,
+      isSuperAdmin,
+      tokenVersion: user.tokenVersion || 0,
+    });
 
     return {
       user: {
@@ -54,7 +59,6 @@ export class AuthService {
         isSuperAdmin,
       },
       token,
-      refreshToken,
     };
   }
 

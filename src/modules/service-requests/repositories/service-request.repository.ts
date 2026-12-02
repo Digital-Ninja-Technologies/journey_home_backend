@@ -20,6 +20,17 @@ export class ServiceRequestRepository {
     return Plan.updateOne({ _id: id }, { $set: { status } }).exec();
   }
 
+  restorePlanStatusAfterRejection(id: Types.ObjectId, status: PlanStatus) {
+    // Do not overwrite a billing or terminal state that changed while the request was under review.
+    return Plan.updateOne(
+      {
+        _id: id,
+        status: { $in: [PlanStatus.SERVICE_REQUEST, PlanStatus.UNDER_REVIEW] },
+      },
+      { $set: { status } },
+    ).exec();
+  }
+
   create(data: Partial<IServiceRequest>) {
     return ServiceRequest.create(data);
   }
@@ -84,7 +95,7 @@ export class ServiceRequestRepository {
     return ServiceRequest.findOne(query).exec();
   }
   findRequestById(id: string) {
-    return ServiceRequest.findById(id).exec();
+    return ServiceRequest.findById(id).select("+planStatusBeforeRequest").exec();
   }
 
   findDocument(query: Record<string, unknown>) {

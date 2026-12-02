@@ -29,6 +29,7 @@ import {
   pageResult,
   PaginatedResult,
 } from "../../../common/utils/pagination";
+import { requestSubscriptionCancellation } from "../../payments/services/subscription-cancellation.service";
 
 type ServiceDocumentWithDownloadUrl = IServiceDocument & {
   url: string;
@@ -68,6 +69,7 @@ export class ServiceRequestService {
     const request = await this.repository.create({
       owner: newOwnerId,
       plan: plan._id,
+      planStatusBeforeRequest: plan.status,
       coveredPersonSnapshot: plan.coveredPerson,
       dateOfDeath: new Date(dto.dateOfDeath),
       serviceLocation: dto.serviceLocation,
@@ -453,9 +455,23 @@ export class ServiceRequestService {
       throw new BadRequestError("Invalid service request id");
     const request = await this.repository.findRequestById(requestId);
     if (!request) throw new NotFoundError("Service request not found");
+    const alreadyApproved = request.status === ServiceRequestStatus.APPROVED;
+
+    if (
+      [
+        ServiceRequestStatus.APPROVED,
+        ServiceRequestStatus.REJECTED,
+        ServiceRequestStatus.CANCELLED,
+        ServiceRequestStatus.CLOSED,
+      ].includes(request.status) &&
+      dto.status !== request.status
+    ) {
+      throw new BadRequestError("A final service request status cannot be changed");
+    }
 
     if (
       dto.status === ServiceRequestStatus.APPROVED &&
+      !alreadyApproved &&
       ![
         ServiceRequestStatus.DOCS_VERIFIED,
         ServiceRequestStatus.UNDER_REVIEW,
@@ -479,7 +495,7 @@ export class ServiceRequestService {
       }
       request.verifiedAt = new Date();
     }
-    if (dto.status === ServiceRequestStatus.APPROVED)
+    if (dto.status === ServiceRequestStatus.APPROVED && !request.approvedAt)
       request.approvedAt = new Date();
     if (dto.status === ServiceRequestStatus.REJECTED) {
       request.rejectionReason = dto.reason;
@@ -498,6 +514,21 @@ export class ServiceRequestService {
       );
     if (dto.status === ServiceRequestStatus.APPROVED)
       await this.repository.setPlanStatus(request.plan, PlanStatus.APPROVED);
+    if (dto.status === ServiceRequestStatus.APPROVED) {
+      await requestSubscriptionCancellation(request.plan, request._id);
+    }
+    if (
+      dto.status === ServiceRequestStatus.REJECTED &&
+      request.planStatusBeforeRequest &&
+      [PlanStatus.ACTIVE, PlanStatus.PAYMENT_DUE, PlanStatus.OVERDUE].includes(
+        request.planStatusBeforeRequest,
+      )
+    ) {
+      await this.repository.restorePlanStatusAfterRejection(
+        request.plan,
+        request.planStatusBeforeRequest,
+      );
+    }
     const notificationEvents: Partial<
       Record<ServiceRequestStatus, NotificationEvent>
     > = {
@@ -547,13 +578,15 @@ export class ServiceRequestService {
         message: copy?.message,
       });
     }
-    await this.audit.record({
-      actorId: adminId,
-      action: `service_request.${dto.status.toLowerCase()}`,
-      resourceType: "ServiceRequest",
-      resourceId: request._id.toString(),
-      metadata: dto.reason ? { reason: dto.reason } : undefined,
-    });
+    if (!alreadyApproved) {
+      await this.audit.record({
+        actorId: adminId,
+        action: `service_request.${dto.status.toLowerCase()}`,
+        resourceType: "ServiceRequest",
+        resourceId: request._id.toString(),
+        metadata: dto.reason ? { reason: dto.reason } : undefined,
+      });
+    }
     return request;
   }
 

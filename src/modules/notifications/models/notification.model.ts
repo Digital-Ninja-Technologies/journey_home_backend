@@ -24,6 +24,7 @@ export enum NotificationEvent {
   ADMIN_SERVICE_REQUEST_CREATED = "AdminServiceRequestCreated",
   ADMIN_SERVICE_DOCUMENT_SUBMITTED = "AdminServiceDocumentSubmitted",
   ADMIN_CONTACT_SUBMITTED = "AdminContactSubmitted",
+  ADMIN_BILLING_CANCELLATION_ISSUE = "AdminBillingCancellationIssue",
 }
 
 export enum NotificationChannel {
@@ -36,6 +37,7 @@ export const ADMIN_NOTIFICATION_EVENTS: NotificationEvent[] = [
   NotificationEvent.ADMIN_SERVICE_REQUEST_CREATED,
   NotificationEvent.ADMIN_SERVICE_DOCUMENT_SUBMITTED,
   NotificationEvent.ADMIN_CONTACT_SUBMITTED,
+  NotificationEvent.ADMIN_BILLING_CANCELLATION_ISSUE,
 ];
 
 export interface INotification extends Document {

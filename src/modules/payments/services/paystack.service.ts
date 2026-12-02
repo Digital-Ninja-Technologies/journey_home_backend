@@ -32,6 +32,7 @@ export interface PaystackPlanData {
 export interface PaystackSubscriptionData {
   subscription_code: string;
   status: string;
+  email_token?: string;
   customer?: { customer_code?: string; email?: string } | number;
   plan?: { plan_code?: string } | number;
   next_payment_date?: string;
@@ -230,6 +231,15 @@ export class PaystackService {
   async fetchSubscription(code: string): Promise<PaystackSubscriptionData> {
     return this.request("retrieve subscription", () =>
       this.client.get(`/subscription/${encodeURIComponent(code)}`),
+    );
+  }
+
+  async disableSubscription(code: string, emailToken: string): Promise<void> {
+    await this.request<unknown>("disable subscription", () =>
+      this.client.post("/subscription/disable", {
+        code,
+        token: emailToken,
+      }),
     );
   }
 

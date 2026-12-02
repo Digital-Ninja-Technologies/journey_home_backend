@@ -37,10 +37,31 @@ import { Payment } from "../models/payment.model";
 import { PaymentWorkerLease } from "../models/payment-worker-lease.model";
 import { IPaymentCheckoutLock } from "../models/payment-checkout-lock.model";
 import { PaymentCheckoutLock } from "../models/payment-checkout-lock.model";
+import { SubscriptionCancellationOutbox } from "../models/subscription-cancellation-outbox.model";
+import { requestSubscriptionCancellation } from "./subscription-cancellation.service";
 
 const MAX_NOTIFICATION_ATTEMPTS = 10;
 const INITIAL_CHECKOUT_URL_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
 const COMPLETED_RECORD_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+async function alertAdminsOfPostApprovalCharge(
+  planId: Types.ObjectId,
+  reference: string,
+): Promise<void> {
+  try {
+    await new NotificationService().notifyAdmins({
+      event: NotificationEvent.ADMIN_BILLING_CANCELLATION_ISSUE,
+      dedupeKey: `post-approval-charge:${reference}`,
+      title: "Charge received after service approval",
+      message: `Paystack reported charge ${reference} for plan ${planId.toString()} after billing cancellation was requested. The payment was recorded and needs review.`,
+    });
+  } catch (error) {
+    logger.error(
+      { error, planId: planId.toString(), reference },
+      "Could not create admin alert for a post-approval charge",
+    );
+  }
+}
 
 interface PaystackWebhookPayload {
   event: string;
@@ -1223,6 +1244,15 @@ export class PaymentService {
             matchedSubscription.plan,
             next,
           );
+        const linkedPlan = await this.repository.findPlanById(matchedSubscription.plan);
+        if (
+          (linkedPlan &&
+            [PlanStatus.APPROVED, PlanStatus.SERVICE_SCHEDULED, PlanStatus.COMPLETED].includes(
+              linkedPlan.status,
+            ))
+        ) {
+          await requestSubscriptionCancellation(matchedSubscription.plan);
+        }
         event.status = "Processed";
       } else if (payload.event === "charge.success") {
         logger.info(
@@ -1424,6 +1454,14 @@ export class PaymentService {
       throw new BadRequestError(
         "Verified recurring transaction does not match the linked plan amount and currency",
       );
+    const cancellationJob = await SubscriptionCancellationOutbox.findOne({
+      planId: subscription.plan,
+    }).select("requestedAt").exec();
+    const cancellationAlreadyRequested =
+      !!cancellationJob &&
+      (!data.paid_at ||
+        Number.isNaN(Date.parse(data.paid_at)) ||
+        new Date(data.paid_at) >= cancellationJob.requestedAt);
     const existing = await this.repository.findByProviderReference(
       data.reference,
     );
@@ -1436,6 +1474,16 @@ export class PaymentService {
         throw new BadRequestError(
           "Provider transaction is already linked to a different payment purpose or plan",
         );
+      if (cancellationAlreadyRequested) {
+        await this.repository.updatePayment(existing._id, {
+          $set: {
+            "metadata.billingCancellationRequestedAt": cancellationJob!.requestedAt,
+            "metadata.manualReconciliationRequired": true,
+            "metadata.reconciliationReason": "charge_after_service_approval",
+          },
+        });
+        await alertAdminsOfPostApprovalCharge(subscription.plan, data.reference);
+      }
       await this.applyProviderTransaction(data);
       return;
     }
@@ -1452,6 +1500,15 @@ export class PaymentService {
         provider: PaymentProvider.PAYSTACK,
         purpose: PaymentPurpose.RECURRING,
         status: PaymentStatus.PROCESSING,
+        ...(cancellationAlreadyRequested
+          ? {
+              metadata: {
+                billingCancellationRequestedAt: cancellationJob?.requestedAt || new Date(),
+                manualReconciliationRequired: true,
+                reconciliationReason: "charge_after_service_approval",
+              },
+            }
+          : {}),
       });
     } catch (error) {
       // Treat a duplicate-key race as idempotent only if the winning row belongs to this same recurring plan.
@@ -1465,6 +1522,17 @@ export class PaymentService {
         raced.purpose !== PaymentPurpose.RECURRING
       )
         throw error;
+    }
+    if (cancellationAlreadyRequested) {
+      logger.error(
+        {
+          reference: data.reference,
+          planId: subscription.plan.toString(),
+          subscriptionId: subscription._id.toString(),
+        },
+        "Recurring Paystack charge arrived after service approval requested billing cancellation; payment recorded for manual review",
+      );
+      await alertAdminsOfPostApprovalCharge(subscription.plan, data.reference);
     }
     await this.applyProviderTransaction(data);
   }

@@ -139,6 +139,10 @@ const eventCopy: Record<NotificationEvent, { title: string; message: string }> =
       title: "New contact message",
       message: "A new contact message has been received",
     },
+    [NotificationEvent.ADMIN_BILLING_CANCELLATION_ISSUE]: {
+      title: "Billing cancellation needs review",
+      message: "A Paystack subscription cancellation needs staff attention.",
+    },
   };
 
 export class NotificationService {
