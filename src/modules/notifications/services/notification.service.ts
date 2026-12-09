@@ -21,6 +21,8 @@ export interface NotificationContent {
   title?: string;
   message?: string;
   emailHtml?: string;
+  actionUrl?: string;
+  actionLabel?: string;
 }
 
 export interface NotificationListResult extends PaginatedResult<INotification> {
@@ -73,6 +75,16 @@ const eventCopy: Record<NotificationEvent, { title: string; message: string }> =
       title: "Plan payments are up to date",
       message:
         "A contribution was received and your plan payment status has been updated.",
+    },
+    [NotificationEvent.PAYMENT_METHOD_EXPIRING]: {
+      title: "Payment card expiring soon",
+      message:
+        "The card saved for your subscription is due to expire soon. Update your payment method to avoid an interruption.",
+    },
+    [NotificationEvent.PAYMENT_METHOD_UPDATE_REQUIRED]: {
+      title: "Payment method needs attention",
+      message:
+        "We could not collect a scheduled contribution. Update your payment method to keep your subscription current.",
     },
     [NotificationEvent.SERVICE_REQUEST_RECEIVED]: {
       title: "Service request received",
@@ -171,6 +183,7 @@ export class NotificationService {
       NotificationEvent.GRACE_PERIOD_STARTED,
       NotificationEvent.PAYMENT_RECOVERY_SUCCESS,
     ];
+    // Card-expiry and payment-method-recovery notices intentionally bypass reminder preferences because billing action is required.
     const serviceEvents = Object.values(NotificationEvent).filter((event) =>
       event.startsWith("Service"),
     );
@@ -194,6 +207,8 @@ export class NotificationService {
           name: user.name || "there",
           title,
           message,
+          actionUrl: content.actionUrl,
+          actionLabel: content.actionLabel,
         }),
     );
     return sent ? "sent" : "failed";

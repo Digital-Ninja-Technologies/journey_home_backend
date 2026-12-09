@@ -189,6 +189,7 @@ export class PaystackService {
     callback_url: string;
     metadata?: Record<string, unknown>;
     plan: string;
+    channels?: string[];
   }): Promise<{
     authorization_url: string;
     access_code: string;
@@ -197,6 +198,34 @@ export class PaystackService {
     return this.request("initialize checkout", () =>
       this.client.post("/transaction/initialize", payload),
     );
+  }
+
+  async getSubscriptionManageLink(code: string): Promise<string> {
+    const result = await this.request<{ link?: string }>(
+      "generate subscription payment method update link",
+      () =>
+        this.client.get(
+          `/subscription/${encodeURIComponent(code)}/manage/link`,
+        ),
+    );
+    if (typeof result.link !== "string") {
+      throw new BadRequestError(
+        "Paystack did not return a subscription management link",
+      );
+    }
+    let link: URL;
+    try {
+      link = new URL(result.link);
+    } catch {
+      throw new BadRequestError("Paystack returned an invalid management link");
+    }
+    if (
+      link.protocol !== "https:" ||
+      !(link.hostname === "paystack.com" || link.hostname.endsWith(".paystack.com"))
+    ) {
+      throw new BadRequestError("Paystack returned an unsafe management link");
+    }
+    return link.toString();
   }
 
   async createPlan(payload: {

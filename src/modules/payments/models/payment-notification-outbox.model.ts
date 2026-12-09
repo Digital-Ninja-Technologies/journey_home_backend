@@ -9,6 +9,8 @@ export interface IPaymentNotificationOutbox extends Document {
   message: string;
   emailStatus: "Pending" | "Sent" | "Skipped" | "Failed";
   inAppStatus: "Pending" | "Sent";
+  // Expiring-card jobs use this provider ID to generate a fresh hosted update link when an email retry runs.
+  providerSubscriptionCode?: string;
   status: "Pending" | "Processing" | "Sent" | "Failed" | "Exhausted";
   attempts: number;
   nextAttemptAt?: Date;
@@ -28,6 +30,7 @@ const schema = new Schema<IPaymentNotificationOutbox>(
     },
     title: { type: String, required: true },
     message: { type: String, required: true },
+    providerSubscriptionCode: { type: String },
     emailStatus: {
       type: String,
       enum: ["Pending", "Sent", "Skipped", "Failed"],

@@ -10,6 +10,8 @@ export enum NotificationEvent {
   GRACE_PERIOD_STARTED = "GracePeriodStarted",
   PAYMENT_OVERDUE = "PaymentOverdue",
   PAYMENT_RECOVERY_SUCCESS = "PaymentRecoverySuccess",
+  PAYMENT_METHOD_EXPIRING = "PaymentMethodExpiring",
+  PAYMENT_METHOD_UPDATE_REQUIRED = "PaymentMethodUpdateRequired",
   SERVICE_REQUEST_RECEIVED = "ServiceRequestReceived",
   SERVICE_DOCUMENTS_APPROVED = "ServiceDocumentsApproved",
   SERVICE_DOCUMENTS_REJECTED = "ServiceDocumentsRejected",

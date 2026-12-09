@@ -63,9 +63,25 @@ async function alertAdminsOfPostApprovalCharge(
   }
 }
 
-interface PaystackWebhookPayload {
-  event: string;
-  data?: {
+interface PaystackExpiringCardItem {
+  expiry_date?: string;
+  description?: string;
+  brand?: string;
+  subscription?: {
+    subscription_code?: string;
+    next_payment_date?: string;
+    amount?: number;
+    plan?: { plan_code?: string; name?: string; id?: number };
+  };
+  customer?: {
+    email?: string;
+    customer_code?: string;
+    first_name?: string;
+    last_name?: string;
+  };
+}
+
+interface PaystackWebhookData {
     reference?: string;
     id?: string | number;
     gateway_response?: string;
@@ -81,11 +97,15 @@ interface PaystackWebhookPayload {
     currency?: string;
     description?: string;
     metadata?: Record<string, unknown>;
-  };
+  }
+
+interface PaystackWebhookPayload {
+  event: string;
+  // Most Paystack events use an object; expiring_cards is a monthly batch array.
+  data?: PaystackWebhookData | PaystackExpiringCardItem[];
 }
 
 export class PaymentService {
-  // Repositories own database queries; this service coordinates them with Paystack and business rules.
   private repository = new PaymentRepository();
 
   // Generates a unique payment reference with a purpose-specific prefix.
@@ -353,6 +373,8 @@ export class PaymentService {
       reference: payment.reference,
       callback_url: env.PAYSTACK_CALLBACK_URL,
       plan: pkg.paystackPlanCode,
+      // Only card checkout is allowed for recurring subscriptions; Paystack will manage future card debits.
+      channels: ["card"],
       metadata: {
         planId: plan._id.toString(),
         paymentId: payment._id.toString(),
@@ -840,14 +862,32 @@ export class PaymentService {
       !payload.event.trim() ||
       (payload.data !== undefined &&
         (!payload.data ||
-          typeof payload.data !== "object" ||
-          Array.isArray(payload.data)))
+          typeof payload.data !== "object"))
     ) {
       throw new BadRequestError("Invalid Paystack webhook payload");
     }
+    // Only subscription.expiring_cards uses a batch array; accepting arrays for other events would hide malformed input.
+    if (
+      (payload.event === "subscription.expiring_cards" &&
+        !Array.isArray(payload.data)) ||
+      (payload.event !== "subscription.expiring_cards" &&
+        Array.isArray(payload.data))
+    ) {
+      throw new BadRequestError("Invalid Paystack webhook payload");
+    }
+    if (
+      Array.isArray(payload.data) &&
+      !payload.data.every(
+        (item) => item && typeof item === "object" && !Array.isArray(item),
+      )
+    ) {
+      throw new BadRequestError("Invalid Paystack expiring-cards payload");
+    }
 
     // Build a stable deduplication key from provider identifiers; hash the raw body as a fallback.
-    const data = payload.data || {};
+    const data: PaystackWebhookData = Array.isArray(payload.data)
+      ? {}
+      : payload.data || {};
     const reference =
       typeof data.reference === "string" ? data.reference : undefined;
     const stableId =
@@ -873,8 +913,7 @@ export class PaymentService {
   private sanitizeWebhookPayload(
     payload: PaystackWebhookPayload,
   ): Record<string, unknown> {
-    // Normalize absent data to an empty object and whitelist nested object fields before persistence.
-    const data = payload.data || {};
+    // Keep only provider fields used by our handlers; webhook payloads can include unrelated customer data.
     const pickObject = (value: unknown, keys: string[]) => {
       if (!value || typeof value !== "object" || Array.isArray(value))
         return undefined;
@@ -885,6 +924,38 @@ export class PaymentService {
           .map((key) => [key, source[key]]),
       );
     };
+    if (Array.isArray(payload.data)) {
+      // Paystack batches expiring cards, so preserve only the card summary and identifiers needed for notifications.
+      const data = payload.data.map((item) => ({
+        expiry_date: item.expiry_date,
+        description: item.description,
+        brand: item.brand,
+        subscription: item.subscription
+          ? {
+              ...(pickObject(item.subscription, [
+                "subscription_code",
+                "next_payment_date",
+                "amount",
+              ]) || {}),
+              plan: pickObject(item.subscription.plan, [
+                "plan_code",
+                "name",
+                "id",
+              ]),
+            }
+          : undefined,
+        customer: pickObject(item.customer, [
+          "email",
+          "customer_code",
+          "first_name",
+          "last_name",
+        ]),
+      }));
+      return { event: payload.event, data };
+    }
+
+    // Normalize ordinary events to an object before applying their field allowlist.
+    const data: PaystackWebhookData = payload.data || {};
     return {
       event: payload.event,
       data: {
@@ -1045,12 +1116,34 @@ export class PaymentService {
     try {
       // Track email and in-app delivery separately so a retry only repeats the channel that still needs work.
       const notifications = new NotificationService();
+      // Generate a fresh hosted URL only for the email attempt; the secret token is never persisted or logged.
+      let actionUrl: string | undefined;
+      const needsUpdateLink = [
+        NotificationEvent.PAYMENT_METHOD_EXPIRING,
+        NotificationEvent.PAYMENT_METHOD_UPDATE_REQUIRED,
+      ].includes(item.event);
+      if (
+        needsUpdateLink &&
+        (item.emailStatus === "Pending" || item.emailStatus === "Failed")
+      ) {
+        if (!item.providerSubscriptionCode) {
+          throw new Error(
+            "Payment method notification has no Paystack subscription code",
+          );
+        }
+        // Generate a fresh hosted URL only for the email attempt; the secret token is never persisted or logged.
+        actionUrl = await new PaystackService().getSubscriptionManageLink(
+          item.providerSubscriptionCode,
+        );
+      }
       const content = {
         userId: item.userId.toString(),
         event: item.event,
         dedupeKey: item.dedupeKey,
         title: item.title,
         message: item.message,
+        actionUrl,
+        actionLabel: actionUrl ? "Update payment method" : undefined,
       };
       let emailStatus = item.emailStatus;
       // Email providers may fail or be disabled; persist the channel result before attempting in-app delivery.
@@ -1130,15 +1223,86 @@ export class PaymentService {
     payload: PaystackWebhookPayload,
   ): Promise<"Processed" | "Ignored"> {
     // This method runs only after signature verification and durable event claiming have happened.
-    const reference = payload.data?.reference;
+    const webhookData: PaystackWebhookData = Array.isArray(payload.data)
+      ? {}
+      : payload.data || {};
+    const reference = webhookData.reference;
     const event = {
       status: "Processing" as "Processing" | "Processed" | "Ignored",
     };
 
     try {
-      if (payload.event === "subscription.create") {
+      if (payload.event === "subscription.expiring_cards") {
+        // Each batch entry is handled independently so one customer's notice cannot suppress another's.
+        if (!Array.isArray(payload.data)) {
+          throw new BadRequestError(
+            "Paystack expiring-cards event must contain a data array",
+          );
+        }
+        const subscriptions = new SubscriptionRepository();
+        for (const card of payload.data) {
+          const subscriptionCode = card.subscription?.subscription_code;
+          const expiryMatch = /^(0?[1-9]|1[0-2])\/(\d{4})$/.exec(
+            card.expiry_date || "",
+          );
+          if (!subscriptionCode || !expiryMatch) {
+            throw new BadRequestError(
+              "Paystack expiring-card entry is missing its subscription code or expiry month",
+            );
+          }
+          const month = expiryMatch[1].padStart(2, "0");
+          const year = expiryMatch[2];
+          const local = await subscriptions.findByProviderCode(subscriptionCode);
+          if (!local) {
+            // Paystack can include subscriptions not represented locally; keep an operator breadcrumb and continue the batch.
+            logger.warn(
+              { subscriptionCode, expiryDate: card.expiry_date },
+              "Expiring Paystack card did not match a local subscription",
+            );
+            continue;
+          }
+          const cardNeedsRenewal =
+            local.status === SubscriptionStatus.ACTIVE ||
+            local.status === SubscriptionStatus.ATTENTION;
+          if (!cardNeedsRenewal) {
+            continue;
+          }
+
+          const cardDescription = card.description || card.brand || "saved card";
+          const expiryLabel = new Date(
+            Number(year),
+            Number(month),
+            0,
+          ).toLocaleDateString("en-NG", {
+            month: "long",
+            year: "numeric",
+            timeZone: "Africa/Lagos",
+          });
+          const dedupeKey = `subscription-card-expiring:${local._id}:${year}-${month}`;
+          // Insert one durable notification job per subscription and expiry month; webhook redeliveries are harmless.
+          await PaymentNotificationOutbox.updateOne(
+            { dedupeKey },
+            {
+              $setOnInsert: {
+                dedupeKey,
+                userId: local.owner,
+                event: NotificationEvent.PAYMENT_METHOD_EXPIRING,
+                title: "Payment card expiring soon",
+                message: `The ${cardDescription} saved for your subscription expires in ${expiryLabel}. Update your payment method to avoid an interruption.`,
+                providerSubscriptionCode: subscriptionCode,
+                status: "Pending",
+                attempts: 0,
+                emailStatus: "Pending",
+                inAppStatus: "Pending",
+              },
+            },
+            { upsert: true },
+          ).exec();
+        }
+        event.status = "Processed";
+      } else if (payload.event === "subscription.create") {
         // Link Paystack's subscription to exactly one pending local subscription using customer and plan identifiers.
-        const data = payload.data || {};
+        const data = webhookData;
 
         const customer =
           data.customer && typeof data.customer === "object"
@@ -1256,15 +1420,15 @@ export class PaymentService {
         event.status = "Processed";
       } else if (payload.event === "charge.success") {
         logger.info(
-          { event: payload.event, reference, amount: payload.data?.amount },
+          { event: payload.event, reference, amount: webhookData.amount },
           "WEBHOOK_HANDLER: Handling charge.success",
         );
         // Charge success is the authoritative event for applying an initial or recurring payment.
-        if (!reference || !payload.data)
+        if (!reference || !payload.data || Array.isArray(payload.data))
           throw new BadRequestError(
             "Paystack successful charge is missing its reference or data",
           );
-        await this.applyChargeSuccess(payload.data);
+        await this.applyChargeSuccess(webhookData);
         event.status = "Processed";
       } else if (
         [
@@ -1276,7 +1440,7 @@ export class PaymentService {
         ].includes(payload.event)
       ) {
         // Invoice/subscription lifecycle events update schedules and subscription state, not plan lifecycle state.
-        const data = payload.data || {};
+        const data = webhookData;
 
         const code =
           data.subscription?.subscription_code || data.subscription_code;
@@ -1360,6 +1524,31 @@ export class PaymentService {
               processedAt: new Date(),
               metadata: { invoiceCode: data.invoice_code },
             });
+
+            // Queue a customer-facing update-card email; the worker generates a fresh Paystack link at send time.
+            const amountLabel = new Intl.NumberFormat("en-NG", {
+              style: "currency",
+              currency: data.currency!,
+            }).format(data.amount! / 100);
+            const dedupeKey = `subscription-payment-method-update:${local._id}:${data.invoice_code}`;
+            await PaymentNotificationOutbox.updateOne(
+              { dedupeKey },
+              {
+                $setOnInsert: {
+                  dedupeKey,
+                  userId: local.owner,
+                  event: NotificationEvent.PAYMENT_METHOD_UPDATE_REQUIRED,
+                  title: "Update your payment method",
+                  message: `Paystack could not collect ${amountLabel} for your subscription${data.description ? ` (${data.description})` : ""}. Update your payment method to keep your subscription current.`,
+                  providerSubscriptionCode: code,
+                  status: "Pending",
+                  attempts: 0,
+                  emailStatus: "Pending",
+                  inAppStatus: "Pending",
+                },
+              },
+              { upsert: true },
+            ).exec();
           }
         } else
           throw new BadRequestError(
@@ -1374,7 +1563,7 @@ export class PaymentService {
           );
         const result = await this.repository.markProviderFailure(
           reference,
-          payload?.data?.gateway_response,
+          webhookData.gateway_response,
         );
         if (!result.matchedCount) {
           const known =
@@ -1398,7 +1587,7 @@ export class PaymentService {
   }
 
   private async applyChargeSuccess(
-    data: NonNullable<PaystackWebhookPayload["data"]>,
+    data: PaystackWebhookData,
   ): Promise<void> {
     // Existing references belong to a known payment, so verify and apply them through the standard idempotent path.
     const reference = String(data.reference || "");
