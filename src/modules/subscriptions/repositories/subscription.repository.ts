@@ -24,14 +24,20 @@ export class SubscriptionRepository {
     }).exec();
   }
 
-  findPendingForOwnerPlanCode(
+  findUnlinkedForOwnerPlanCode(
     owner: Types.ObjectId | string,
     providerPlanCode: string,
   ) {
     return Subscription.find({
       owner,
       providerPlanCode,
-      status: SubscriptionStatus.PENDING,
+      // A successful charge can activate the local row before subscription.create is processed.
+      // Include Active rows, but only when no Paystack subscription has been attached yet.
+      status: { $in: [SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE] },
+      $or: [
+        { providerSubscriptionCode: { $exists: false } },
+        { providerSubscriptionCode: null },
+      ],
     }).exec();
   }
 
@@ -60,7 +66,15 @@ export class SubscriptionRepository {
     startedAt?: Date;
   }) {
     return Subscription.findOneAndUpdate(
-      { _id: data.id },
+      {
+        _id: data.id,
+        // Do not let a late or duplicate event replace another Paystack subscription link.
+        $or: [
+          { providerSubscriptionCode: { $exists: false } },
+          { providerSubscriptionCode: null },
+          { providerSubscriptionCode: data.code },
+        ],
+      },
       {
         $set: {
           providerSubscriptionCode: data.code,

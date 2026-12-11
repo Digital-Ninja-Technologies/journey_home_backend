@@ -1339,33 +1339,49 @@ export class PaymentService {
             ? (await this.repository.findOwnerByEmail(customer.email))?._id
             : null);
 
+        const subscriptions = new SubscriptionRepository();
         const candidates =
           !existing && matchedOwnerId && providerPlan.plan_code
-            ? await new SubscriptionRepository().findPendingForOwnerPlanCode(
+            ? await subscriptions.findUnlinkedForOwnerPlanCode(
                 matchedOwnerId,
                 providerPlan.plan_code,
               )
             : [];
 
-        let pending: ISubscription | undefined;
-        // Use data.metadata.planId if passed to uniquely identify which plan this subscription belongs to
+        let matchedCandidate: ISubscription | undefined;
+        // Prefer Paystack metadata's exact local plan ID, including if charge.success already activated it.
         const metadataPlanId = typeof data.metadata?.planId === "string" ? data.metadata.planId : undefined;
         if (metadataPlanId) {
-          pending = candidates.find((c) => c.plan.toString() === metadataPlanId);
-          if (!pending && !existing) {
-            // Also check directly by plan id in case it wasn't captured in candidates
-            const byPlan = await new SubscriptionRepository().findByPlan(metadataPlanId);
-            if (byPlan && byPlan.status === SubscriptionStatus.PENDING) {
-              pending = byPlan;
+          matchedCandidate = candidates.find((c) => c.plan.toString() === metadataPlanId);
+          if (!matchedCandidate && !existing) {
+            // Metadata can identify the exact row even when customer matching did not return candidates.
+            const byPlan = await subscriptions.findByPlan(metadataPlanId);
+            const statusCanBeLinked =
+              !!byPlan &&
+              [SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE].includes(byPlan.status);
+            const ownerMatches =
+              !matchedOwnerId ||
+              (byPlan && byPlan.owner.toString() === matchedOwnerId.toString());
+            const providerPlanMatches =
+              !providerPlan.plan_code ||
+              byPlan?.providerPlanCode === providerPlan.plan_code;
+            if (
+              byPlan &&
+              statusCanBeLinked &&
+              !byPlan.providerSubscriptionCode &&
+              ownerMatches &&
+              providerPlanMatches
+            ) {
+              matchedCandidate = byPlan;
             }
           }
         }
 
-        if (!pending && candidates.length === 1) {
-          pending = candidates[0];
-        } else if (!pending && candidates.length > 1 && !existing) {
+        if (!matchedCandidate && candidates.length === 1) {
+          matchedCandidate = candidates[0];
+        } else if (!matchedCandidate && candidates.length > 1 && !existing) {
           throw new BadRequestError(
-            "Paystack subscription cannot be matched to a unique pending Journey Home plan",
+            "Paystack subscription cannot be matched to a unique unlinked Journey Home plan",
           );
         }
 
@@ -1374,10 +1390,10 @@ export class PaymentService {
           typeof data.subscription_code !== "string"
         )
           throw new BadRequestError("Paystack subscription code is invalid");
-        const matchedSubscription = existing || pending;
+        const matchedSubscription = existing || matchedCandidate;
         if (!matchedSubscription || !data.subscription_code)
           throw new BadRequestError(
-            "Paystack subscription cannot yet be matched to a local pending plan",
+            "Paystack subscription cannot yet be matched to an unlinked local plan",
           );
         const next = data.next_payment_date
           ? new Date(data.next_payment_date)
@@ -1393,7 +1409,7 @@ export class PaymentService {
             "Paystack subscription schedule date is invalid",
           );
 
-        await new SubscriptionRepository().attachProvider({
+        const attached = await subscriptions.attachProvider({
           id: matchedSubscription._id,
           code: data.subscription_code,
           customerCode:
@@ -1403,6 +1419,15 @@ export class PaymentService {
           nextPaymentDate: next,
           startedAt,
         });
+        if (!attached) {
+          // Another event may have linked this row concurrently; accept the same code, but never overwrite a different one.
+          const current = await subscriptions.findByPlan(matchedSubscription.plan);
+          if (current?.providerSubscriptionCode !== data.subscription_code) {
+            throw new BadRequestError(
+              "Local subscription was linked to a different Paystack subscription",
+            );
+          }
+        }
         if (next)
           await this.repository.updatePlanNextPaymentDate(
             matchedSubscription.plan,
