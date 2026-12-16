@@ -7,8 +7,6 @@ import {
 } from "../../../common/utils/pagination";
 import { BadRequestError } from "../../../common/errors/BadRequestError";
 import { PaymentPurpose, PaymentStatus } from "../models/payment.model";
-import { PaystackEvent } from "../models/paystack-event.model";
-import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
 import { logger } from "../../../common/logger/logger";
 import { UnauthorizedError } from "../../../common/errors/UnauthorizedError";
 
@@ -111,15 +109,21 @@ export class PaymentController {
       // Never acknowledge a webhook that was not durably accepted. Non-2xx responses
       // let Paystack retry legitimate deliveries during transient configuration or DB issues.
       if (error instanceof UnauthorizedError) {
-        res.status(401).json({ success: false, message: "Invalid webhook signature" });
+        res
+          .status(401)
+          .json({ success: false, message: "Invalid webhook signature" });
         return;
       }
       if (error instanceof BadRequestError) {
-        res.status(400).json({ success: false, message: "Invalid webhook payload" });
+        res
+          .status(400)
+          .json({ success: false, message: "Invalid webhook payload" });
         return;
       }
       // For database / transient server crashes, return 500 to let Paystack retry
-      res.status(500).json({ success: false, message: "Internal error processing webhook" });
+      res
+        .status(500)
+        .json({ success: false, message: "Internal error processing webhook" });
     }
   };
 
@@ -129,21 +133,7 @@ export class PaymentController {
     next: NextFunction,
   ): Promise<void> => {
     try {
-      const events = await PaystackEvent.find()
-        .sort({ createdAt: -1 })
-        .limit(50)
-        .select(
-          "eventKey event reference status attempts errorMessage createdAt updatedAt",
-        )
-        .lean();
-      const outbox = await PaymentNotificationOutbox.find()
-        .sort({ createdAt: -1 })
-        .limit(20)
-        .select(
-          "dedupeKey event status emailStatus inAppStatus attempts createdAt",
-        )
-        .lean();
-      successResponse(res, "Webhook status retrieved", { events, outbox });
+      successResponse(res, "Webhook and billing status retrieved", await this.service.getOperationalStatus());
     } catch (error) {
       next(error);
     }

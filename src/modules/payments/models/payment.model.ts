@@ -80,6 +80,9 @@ const PaymentSchema = new Schema<IPayment>(
 
     billingCycle: { type: String },
 
+    // Attempt count belongs to the payment cycle; payment retries do not share notification retry state.
+    metadata: { type: Schema.Types.Mixed },
+
     failureCode: { type: String },
 
     failureMessage: { type: String },
@@ -88,9 +91,10 @@ const PaymentSchema = new Schema<IPayment>(
 
     processedAt: { type: Date },
 
-    metadata: { type: Schema.Types.Mixed },
   },
   { timestamps: true },
 );
+
+PaymentSchema.index({ plan: 1, purpose: 1, billingCycle: 1, createdAt: 1 });
 
 export const Payment = mongoose.model<IPayment>("Payment", PaymentSchema);

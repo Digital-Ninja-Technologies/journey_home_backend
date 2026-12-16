@@ -20,6 +20,18 @@ export interface PaystackTransactionData {
   subscription_code?: string;
   plan?: { plan_code?: string } | number;
   metadata?: Record<string, unknown>;
+  authorization?: {
+    authorization_code?: string;
+    reusable?: boolean;
+    channel?: string;
+    signature?: string;
+    exp_month?: string;
+    exp_year?: string;
+    last4?: string;
+    card_type?: string;
+    bank?: string;
+  };
+  customer_code?: string;
 }
 
 export interface PaystackPlanData {
@@ -74,7 +86,14 @@ export class PaystackService {
         Object.values(ax.response?.data?.errors || {}).flat()[0];
       if (ax.response) {
         const providerStatus = ax.response.status;
-        const status = providerStatus === 429 ? 503 : providerStatus === 401 || providerStatus === 403 || providerStatus >= 500 ? 502 : 400;
+        const status =
+          providerStatus === 429
+            ? 503
+            : providerStatus === 401 ||
+                providerStatus === 403 ||
+                providerStatus >= 500
+              ? 502
+              : 400;
         throw new AppError(
           providerMessage
             ? `Paystack ${operation} failed: ${providerMessage}`
@@ -102,20 +121,27 @@ export class PaystackService {
     timestampedSignature?: string | string[] | undefined,
   ): boolean {
     if (!rawBody) {
-      logger.warn("WEBHOOK_SIG: No raw body available for signature verification");
+      logger.warn(
+        "WEBHOOK_SIG: No raw body available for signature verification",
+      );
       return false;
     }
     const secureEquals = (expectedHex: string, receivedHex: string) => {
       if (!/^[a-f0-9]{128}$/i.test(receivedHex)) return false;
       const expected = Buffer.from(expectedHex, "hex");
       const received = Buffer.from(receivedHex, "hex");
-      return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+      return (
+        expected.length === received.length &&
+        crypto.timingSafeEqual(expected, received)
+      );
     };
 
     if (typeof legacySignature === "string" && env.PAYSTACK_SECRET_KEY) {
-      const expected = crypto.createHmac("sha512", env.PAYSTACK_SECRET_KEY).update(rawBody).digest("hex");
+      const expected = crypto
+        .createHmac("sha512", env.PAYSTACK_SECRET_KEY)
+        .update(rawBody)
+        .digest("hex");
       if (secureEquals(expected, legacySignature)) {
-
         return true;
       }
       logger.warn("WEBHOOK_SIG: Legacy signature did not match");
@@ -134,16 +160,25 @@ export class PaystackService {
       return false;
     }
     const fields = timestampedSignature.split(",").map((part) => part.trim());
-    const timestamp = fields.map((part) => /^t=(\d+)$/.exec(part)).find(Boolean)?.[1];
+    const timestamp = fields
+      .map((part) => /^t=(\d+)$/.exec(part))
+      .find(Boolean)?.[1];
     if (!timestamp) {
       logger.warn("WEBHOOK_SIG_FAILED: Timestamped signature has no t= field");
       return false;
     }
     const timestampSeconds = Number(timestamp);
     const tolerance = env.PAYSTACK_WEBHOOK_TOLERANCE_SECONDS;
-    if (!Number.isSafeInteger(timestampSeconds) || Math.abs(Date.now() / 1000 - timestampSeconds) > tolerance) {
+    if (
+      !Number.isSafeInteger(timestampSeconds) ||
+      Math.abs(Date.now() / 1000 - timestampSeconds) > tolerance
+    ) {
       logger.warn(
-        { timestampSeconds, tolerance, drift: Math.abs(Date.now() / 1000 - timestampSeconds) },
+        {
+          timestampSeconds,
+          tolerance,
+          drift: Math.abs(Date.now() / 1000 - timestampSeconds),
+        },
         "WEBHOOK_SIG_FAILED: Timestamped signature outside tolerance window",
       );
       return false;
@@ -153,18 +188,29 @@ export class PaystackService {
       const match = /^v1=(?:(whk_[^:]+):)?([a-f0-9]{128})$/i.exec(part);
       return match ? [{ keyId: match[1], signature: match[2] }] : [];
     });
-    const configured = env.PAYSTACK_WEBHOOK_SECRETS.split(",").map((entry) => {
-      const separator = entry.indexOf("=");
-      return separator > 0
-        ? { keyId: entry.slice(0, separator).trim(), secret: entry.slice(separator + 1).trim() }
-        : { keyId: undefined, secret: entry.trim() };
-    }).filter((entry) => entry.secret);
+    const configured = env.PAYSTACK_WEBHOOK_SECRETS.split(",")
+      .map((entry) => {
+        const separator = entry.indexOf("=");
+        return separator > 0
+          ? {
+              keyId: entry.slice(0, separator).trim(),
+              secret: entry.slice(separator + 1).trim(),
+            }
+          : { keyId: undefined, secret: entry.trim() };
+      })
+      .filter((entry) => entry.secret);
 
-    const matched = signatures.some(({ keyId, signature }) => configured.some(({ keyId: configuredId, secret }) => {
-      if (keyId && configuredId && keyId !== configuredId) return false;
-      const expected = crypto.createHmac("sha512", secret).update(`${timestamp}.`).update(rawBody).digest("hex");
-      return secureEquals(expected, signature);
-    }));
+    const matched = signatures.some(({ keyId, signature }) =>
+      configured.some(({ keyId: configuredId, secret }) => {
+        if (keyId && configuredId && keyId !== configuredId) return false;
+        const expected = crypto
+          .createHmac("sha512", secret)
+          .update(`${timestamp}.`)
+          .update(rawBody)
+          .digest("hex");
+        return secureEquals(expected, signature);
+      }),
+    );
 
     if (!matched) {
       logger.warn(
@@ -188,15 +234,32 @@ export class PaystackService {
     reference: string;
     callback_url: string;
     metadata?: Record<string, unknown>;
-    plan: string;
+    plan?: string;
     channels?: string[];
   }): Promise<{
     authorization_url: string;
     access_code: string;
     reference: string;
   }> {
+    // No plan is passed for target-based billing: plan codes create provider subscriptions.
     return this.request("initialize checkout", () =>
       this.client.post("/transaction/initialize", payload),
+    );
+  }
+
+  async chargeAuthorization(payload: {
+    email: string;
+    amount: number;
+    authorization_code: string;
+    currency: string;
+    reference: string;
+    metadata: Record<string, unknown>;
+  }): Promise<
+    PaystackTransactionData & { paused?: boolean; authorization_url?: string }
+  > {
+    // Paystack returns either a transaction result or a paused 2FA authorization flow.
+    return this.request("charge saved card authorization", () =>
+      this.client.post("/transaction/charge_authorization", payload),
     );
   }
 
@@ -221,7 +284,10 @@ export class PaystackService {
     }
     if (
       link.protocol !== "https:" ||
-      !(link.hostname === "paystack.com" || link.hostname.endsWith(".paystack.com"))
+      !(
+        link.hostname === "paystack.com" ||
+        link.hostname.endsWith(".paystack.com")
+      )
     ) {
       throw new BadRequestError("Paystack returned an unsafe management link");
     }

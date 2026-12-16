@@ -13,6 +13,8 @@ import {
   IPayment,
 } from "../models/payment.model";
 import { PaystackEvent } from "../models/paystack-event.model";
+import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
+import { CardAuthorization, ICardAuthorization } from "../models/card-authorization.model";
 import { Package } from "../../packages/models/package.model";
 import { PageOptions, escapeRegex } from "../../../common/utils/pagination";
 import { Subscription } from "../../subscriptions/models/subscription.model";
@@ -23,6 +25,20 @@ import {
 
 export class PaymentRepository {
   private readonly checkoutLockLeaseMs = 60_000;
+
+  saveReusableCardAuthorization(data: Partial<ICardAuthorization>) {
+    return CardAuthorization.updateOne({ owner: data.owner }, { $set: data }, { upsert: true }).exec();
+  }
+
+  async getWebhookAndOutboxStatus() {
+    const [events, outbox] = await Promise.all([
+      PaystackEvent.find().sort({ createdAt: -1 }).limit(50)
+        .select("eventKey event reference status attempts errorMessage createdAt updatedAt").lean(),
+      PaymentNotificationOutbox.find().sort({ createdAt: -1 }).limit(20)
+        .select("dedupeKey event status emailStatus inAppStatus attempts createdAt").lean(),
+    ]);
+    return { events, outbox };
+  }
 
   async acquireInitialCheckoutLock(
     key: string,
@@ -343,6 +359,7 @@ export class PaymentRepository {
           lastPaymentAt: paymentDate,
           ...(nextPaymentDate ? { nextPaymentDate } : {}),
         },
+        $unset: { billingCycleExhausted: 1, billingCycleExhaustedFor: 1 },
       },
       { session },
     ).exec();
@@ -386,6 +403,7 @@ export class PaymentRepository {
           status: PlanStatus.ACTIVE,
           coverageStatus: CoverageStatus.COVERED,
           lastPaymentAt: paymentDate,
+          billingAnchorDate: paymentDate,
           ...(nextPaymentDate ? { nextPaymentDate } : {}),
         },
       },

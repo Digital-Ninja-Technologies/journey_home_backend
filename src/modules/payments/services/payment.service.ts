@@ -5,7 +5,11 @@ import { ConflictError } from "../../../common/errors/ConflictError";
 import { UnauthorizedError } from "../../../common/errors/UnauthorizedError";
 import { ForbiddenError } from "../../../common/errors/ForbiddenError";
 import { NotFoundError } from "../../../common/errors/NotFoundError";
-import { PlanStatus, Plan, CoverageStatus } from "../../plans/models/plan.model";
+import {
+  PlanStatus,
+  Plan,
+  CoverageStatus,
+} from "../../plans/models/plan.model";
 import {
   Notification,
   NotificationEvent,
@@ -19,6 +23,7 @@ import {
 } from "../models/payment.model";
 import { PaystackService, PaystackTransactionData } from "./paystack.service";
 import { PaymentRepository } from "../repositories/payment.repository";
+import { BillingRepository } from "../repositories/billing.repository";
 import { SubscriptionRepository } from "../../subscriptions/repositories/subscription.repository";
 import { SubscriptionStatus } from "../../subscriptions/models/subscription.model";
 import { ISubscription } from "../../subscriptions/models/subscription.model";
@@ -28,7 +33,10 @@ import {
   PaginatedResult,
 } from "../../../common/utils/pagination";
 import { env } from "@/config/application";
-import { addOneMonthPreservingBillingDay } from "../../plans/services/date.service";
+import {
+  addOneMonthPreservingBillingDay,
+  nextAnchoredBillingDate,
+} from "../../plans/services/date.service";
 import crypto from "crypto";
 import { logger } from "../../../common/logger/logger";
 import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
@@ -39,6 +47,7 @@ import { IPaymentCheckoutLock } from "../models/payment-checkout-lock.model";
 import { PaymentCheckoutLock } from "../models/payment-checkout-lock.model";
 import { SubscriptionCancellationOutbox } from "../models/subscription-cancellation-outbox.model";
 import { requestSubscriptionCancellation } from "./subscription-cancellation.service";
+import { BillingService } from "./billing.service";
 
 const MAX_NOTIFICATION_ATTEMPTS = 10;
 const INITIAL_CHECKOUT_URL_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
@@ -82,22 +91,23 @@ interface PaystackExpiringCardItem {
 }
 
 interface PaystackWebhookData {
-    reference?: string;
-    id?: string | number;
-    gateway_response?: string;
-    customer?: { customer_code?: string; email?: string } | number;
-    plan?: { plan_code?: string } | number;
-    subscription_code?: string;
-    subscription?: { subscription_code?: string; next_payment_date?: string };
-    next_payment_date?: string;
-    createdAt?: string;
-    status?: string;
-    invoice_code?: string;
-    amount?: number;
-    currency?: string;
-    description?: string;
-    metadata?: Record<string, unknown>;
-  }
+  reference?: string;
+  id?: string | number;
+  gateway_response?: string;
+  customer?: { customer_code?: string; email?: string } | number;
+  plan?: { plan_code?: string } | number;
+  subscription_code?: string;
+  subscription?: { subscription_code?: string; next_payment_date?: string };
+  next_payment_date?: string;
+  createdAt?: string;
+  status?: string;
+  invoice_code?: string;
+  amount?: number;
+  currency?: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+  authorization?: PaystackTransactionData["authorization"];
+}
 
 interface PaystackWebhookPayload {
   event: string;
@@ -232,36 +242,12 @@ export class PaymentService {
       );
     }
 
-    // Paystack needs the owner's email and the package's Paystack plan code to initialize a subscription checkout.
+    // Use the exact customer email attached to the saved card authorization.
     const user = await this.repository.findUserEmail(ownerId);
     if (!user?.email)
       throw new BadRequestError(
         "User email is required for payment initialization",
       );
-
-    const pkg = await this.repository.findPlanPackage(plan.package);
-    if (!pkg?.paystackPlanCode)
-      throw new BadRequestError("Package is not configured for subscriptions");
-    const subscriptions = new SubscriptionRepository();
-
-    // Create the local subscription before contacting Paystack so later callbacks can be matched to this plan.
-    let subscription = await subscriptions.findByPlan(plan._id);
-
-    if (!subscription)
-      subscription = await subscriptions.create({
-        owner: plan.owner,
-        plan: plan._id,
-        package: plan.package,
-        provider: "paystack",
-        providerPlanCode: pkg.paystackPlanCode,
-        status: SubscriptionStatus.PENDING,
-      });
-    else if (subscription.status !== SubscriptionStatus.PENDING)
-      throw new BadRequestError("A subscription already exists for this plan");
-    else if (subscription.providerPlanCode !== pkg.paystackPlanCode) {
-      subscription.providerPlanCode = pkg.paystackPlanCode;
-      await subscription.save();
-    }
 
     // Reconcile an existing local checkout with Paystack before reusing it; local state may be stale after a callback failure.
     if (existingPayment) {
@@ -372,8 +358,8 @@ export class PaymentService {
       currency: payment.currency,
       reference: payment.reference,
       callback_url: env.PAYSTACK_CALLBACK_URL,
-      plan: pkg.paystackPlanCode,
-      // Only card checkout is allowed for recurring subscriptions; Paystack will manage future card debits.
+      // Omitting Paystack's plan code makes this a one-time charge. Our Mongo-backed scheduler
+      // will charge each target's saved card authorization independently after confirmation.
       channels: ["card"],
       metadata: {
         planId: plan._id.toString(),
@@ -435,13 +421,19 @@ export class PaymentService {
     if (expectedOwnerId && !isAdmin) {
       const existing = await this.repository.findByProviderReference(reference);
       if (existing && existing.owner.toString() !== expectedOwnerId) {
-        throw new ForbiddenError("You do not have permission to verify this payment");
+        throw new ForbiddenError(
+          "You do not have permission to verify this payment",
+        );
       }
     }
     const providerData = await new PaystackService().verifyTransaction(
       reference,
     );
-    return this.applyProviderTransaction(providerData, expectedOwnerId, isAdmin);
+    return this.applyProviderTransaction(
+      providerData,
+      expectedOwnerId,
+      isAdmin,
+    );
   }
 
   async applyProviderTransaction(
@@ -455,6 +447,7 @@ export class PaymentService {
       !providerData.reference.trim()
     )
       throw new BadRequestError("Provider reference is missing or invalid");
+
     if (
       typeof providerData.amount !== "number" ||
       !Number.isSafeInteger(providerData.amount) ||
@@ -467,10 +460,86 @@ export class PaymentService {
     const payment = await this.repository.findByProviderReference(
       providerData.reference,
     );
+
     if (!payment) throw new NotFoundError("Payment not found");
 
-    if (expectedOwnerId && !isAdmin && payment.owner.toString() !== expectedOwnerId) {
-      throw new ForbiddenError("You do not have permission to verify this payment");
+    if (
+      expectedOwnerId &&
+      !isAdmin &&
+      payment.owner.toString() !== expectedOwnerId
+    ) {
+      throw new ForbiddenError(
+        "You do not have permission to verify this payment",
+      );
+    }
+
+    // Validate the full charge identity before persisting any returned authorization data.
+    if (
+      providerData.amount !== payment.amount ||
+      providerData.currency !== payment.currency
+    ) {
+      throw new BadRequestError("Payment verification mismatch");
+    }
+
+    // Save a reusable card only after Paystack confirms a successful card transaction. Encryption
+    // is authenticated (AES-GCM); exact checkout email is retained because Paystack binds it to AUTH.
+    if (
+      providerData.status?.toLowerCase() === "success" &&
+      providerData.authorization?.authorization_code
+    ) {
+      const auth = providerData.authorization;
+      const key = env.PAYSTACK_AUTH_ENCRYPTION_KEY;
+
+      if (!key || !/^[a-f0-9]{64}$/i.test(key)) {
+        logger.error(
+          { paymentId: payment._id.toString() },
+          "Reusable authorization received but PAYSTACK_AUTH_ENCRYPTION_KEY is missing or invalid",
+        );
+      } else if (
+        auth.reusable === true &&
+        auth.channel?.toLowerCase() === "card"
+      ) {
+        const iv = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv(
+          "aes-256-gcm",
+          Buffer.from(key, "hex"),
+          iv,
+        );
+
+        const authorization_code = auth.authorization_code ;
+        if (!authorization_code) {
+          logger.error("authorization code is missing");
+        } else {
+          const ciphertext = Buffer.concat([
+            cipher.update(authorization_code, "utf8"),
+            cipher.final(),
+          ]);
+
+          const encrypted = [
+            iv.toString("hex"),
+            cipher.getAuthTag().toString("hex"),
+            ciphertext.toString("hex"),
+          ].join(":");
+
+          const email = providerData.customer?.email;
+
+          if (email)
+            await this.repository.saveReusableCardAuthorization({
+              owner: payment.owner,
+              email,
+              customerCode: providerData.customer?.customer_code,
+              authorizationCodeEncrypted: encrypted,
+              reusable: true,
+              channel: "card",
+              signature: auth.signature,
+              cardType: auth.card_type,
+              last4: auth.last4,
+              expMonth: auth.exp_month,
+              expYear: auth.exp_year,
+              active: true,
+            });
+        }
+      }
     }
 
     // The provider reference must identify the same exact charge amount and currency that we originally requested.
@@ -484,33 +553,47 @@ export class PaymentService {
     // Map provider statuses into final outcomes and retryable/non-final outcomes explicitly.
     if (typeof providerData.status !== "string" || !providerData.status.trim())
       throw new BadRequestError("Provider transaction status is missing");
+
     const status = providerData.status.toLowerCase();
     const successful = status === "success";
+
     const definitiveFailure = status === "failed" || status === "reversed";
+
     const nonFinal =
       status === "pending" ||
       status === "abandoned" ||
       status === "ongoing" ||
       status === "processing" ||
       status === "queued";
+    
     if (!successful && !definitiveFailure && !nonFinal)
       throw new BadRequestError(
         `Unsupported Paystack transaction status: ${providerData.status}`,
       );
+    
     // Successful payments are immutable here: a later reversal suspends coverage and updates plan and payment status
     if (payment.status === PaymentStatus.SUCCESSFUL) {
       if (status === "reversed") {
+
         const session = await mongoose.startSession();
         let contributionAdjustmentApplied = false;
         let reconciliationRequired = false;
+
         try {
           await session.withTransaction(async () => {
             contributionAdjustmentApplied = false;
             reconciliationRequired = false;
-            const current = await this.repository.findCurrentPayment(payment._id, session);
+            const current = await this.repository.findCurrentPayment(
+              payment._id,
+              session,
+            );
+
             if (!current || current.status !== PaymentStatus.SUCCESSFUL) return;
 
-            const plan = await this.repository.findPlanById(current.plan, session);
+            const plan = await this.repository.findPlanById(
+              current.plan,
+              session,
+            );
             if (plan && plan.totalContributedAmount >= current.amount) {
               const adjusted = await Plan.updateOne(
                 {
@@ -540,7 +623,9 @@ export class PaymentService {
               {
                 $set: {
                   status: PaymentStatus.FAILED,
-                  failureMessage: providerData.gateway_response || "Payment was reversed by provider",
+                  failureMessage:
+                    providerData.gateway_response ||
+                    "Payment was reversed by provider",
                   "metadata.providerReversal": {
                     detectedAt: new Date(),
                     status,
@@ -553,7 +638,8 @@ export class PaymentService {
                   ...(reconciliationRequired
                     ? {
                         "metadata.manualReconciliationRequired": true,
-                        "metadata.reconciliationReason": "reversal_contribution_adjustment_failed",
+                        "metadata.reconciliationReason":
+                          "reversal_contribution_adjustment_failed",
                       }
                     : {}),
                 },
@@ -567,12 +653,20 @@ export class PaymentService {
 
         if (reconciliationRequired) {
           logger.error(
-            { paymentId: payment._id.toString(), reference: providerData.reference, amount: payment.amount },
+            {
+              paymentId: payment._id.toString(),
+              reference: providerData.reference,
+              amount: payment.amount,
+            },
             "Paystack reversal was recorded but the plan contribution could not be safely deducted; manual reconciliation is required",
           );
         } else if (contributionAdjustmentApplied) {
           logger.error(
-            { paymentId: payment._id.toString(), reference: providerData.reference, amount: payment.amount },
+            {
+              paymentId: payment._id.toString(),
+              reference: providerData.reference,
+              amount: payment.amount,
+            },
             "Paystack reversal was recorded and the plan contribution was deducted",
           );
         }
@@ -655,13 +749,16 @@ export class PaymentService {
           );
           if (!plan) throw new NotFoundError("Plan not found");
 
-          // Prefer Paystack's next billing date; otherwise advance from the confirmed payment date.
-          const providerNextDate = providerData.next_payment_date
-            ? new Date(providerData.next_payment_date)
-            : undefined;
+          // The local schedule is authoritative. For recurring attempts, advance from the due date
+          // that was charged, never from webhook arrival time or Paystack subscription fields.
           const nextPaymentDate =
-            providerNextDate && !Number.isNaN(providerNextDate.getTime())
-              ? providerNextDate
+            updated.purpose === PaymentPurpose.RECURRING
+              ? nextAnchoredBillingDate(
+                  plan.billingAnchorDate ||
+                    plan.nextPaymentDate ||
+                    plan.startDate,
+                  plan.nextPaymentDate || plan.startDate,
+                )
               : addOneMonthPreservingBillingDay(paymentDate);
 
           let shouldActivateSubscription =
@@ -861,8 +958,7 @@ export class PaymentService {
       typeof payload.event !== "string" ||
       !payload.event.trim() ||
       (payload.data !== undefined &&
-        (!payload.data ||
-          typeof payload.data !== "object"))
+        (!payload.data || typeof payload.data !== "object"))
     ) {
       throw new BadRequestError("Invalid Paystack webhook payload");
     }
@@ -1252,7 +1348,8 @@ export class PaymentService {
           }
           const month = expiryMatch[1].padStart(2, "0");
           const year = expiryMatch[2];
-          const local = await subscriptions.findByProviderCode(subscriptionCode);
+          const local =
+            await subscriptions.findByProviderCode(subscriptionCode);
           if (!local) {
             // Paystack can include subscriptions not represented locally; keep an operator breadcrumb and continue the batch.
             logger.warn(
@@ -1268,7 +1365,8 @@ export class PaymentService {
             continue;
           }
 
-          const cardDescription = card.description || card.brand || "saved card";
+          const cardDescription =
+            card.description || card.brand || "saved card";
           const expiryLabel = new Date(
             Number(year),
             Number(month),
@@ -1350,15 +1448,22 @@ export class PaymentService {
 
         let matchedCandidate: ISubscription | undefined;
         // Prefer Paystack metadata's exact local plan ID, including if charge.success already activated it.
-        const metadataPlanId = typeof data.metadata?.planId === "string" ? data.metadata.planId : undefined;
+        const metadataPlanId =
+          typeof data.metadata?.planId === "string"
+            ? data.metadata.planId
+            : undefined;
         if (metadataPlanId) {
-          matchedCandidate = candidates.find((c) => c.plan.toString() === metadataPlanId);
+          matchedCandidate = candidates.find(
+            (c) => c.plan.toString() === metadataPlanId,
+          );
           if (!matchedCandidate && !existing) {
             // Metadata can identify the exact row even when customer matching did not return candidates.
             const byPlan = await subscriptions.findByPlan(metadataPlanId);
             const statusCanBeLinked =
               !!byPlan &&
-              [SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE].includes(byPlan.status);
+              [SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE].includes(
+                byPlan.status,
+              );
             const ownerMatches =
               !matchedOwnerId ||
               (byPlan && byPlan.owner.toString() === matchedOwnerId.toString());
@@ -1421,7 +1526,9 @@ export class PaymentService {
         });
         if (!attached) {
           // Another event may have linked this row concurrently; accept the same code, but never overwrite a different one.
-          const current = await subscriptions.findByPlan(matchedSubscription.plan);
+          const current = await subscriptions.findByPlan(
+            matchedSubscription.plan,
+          );
           if (current?.providerSubscriptionCode !== data.subscription_code) {
             throw new BadRequestError(
               "Local subscription was linked to a different Paystack subscription",
@@ -1433,12 +1540,16 @@ export class PaymentService {
             matchedSubscription.plan,
             next,
           );
-        const linkedPlan = await this.repository.findPlanById(matchedSubscription.plan);
+        const linkedPlan = await this.repository.findPlanById(
+          matchedSubscription.plan,
+        );
         if (
-          (linkedPlan &&
-            [PlanStatus.APPROVED, PlanStatus.SERVICE_SCHEDULED, PlanStatus.COMPLETED].includes(
-              linkedPlan.status,
-            ))
+          linkedPlan &&
+          [
+            PlanStatus.APPROVED,
+            PlanStatus.SERVICE_SCHEDULED,
+            PlanStatus.COMPLETED,
+          ].includes(linkedPlan.status)
         ) {
           await requestSubscriptionCancellation(matchedSubscription.plan);
         }
@@ -1611,9 +1722,7 @@ export class PaymentService {
     }
   }
 
-  private async applyChargeSuccess(
-    data: PaystackWebhookData,
-  ): Promise<void> {
+  private async applyChargeSuccess(data: PaystackWebhookData): Promise<void> {
     // Existing references belong to a known payment, so verify and apply them through the standard idempotent path.
     const reference = String(data.reference || "");
     if (!reference) throw new BadRequestError("Provider reference is missing");
@@ -1670,7 +1779,9 @@ export class PaymentService {
       );
     const cancellationJob = await SubscriptionCancellationOutbox.findOne({
       planId: subscription.plan,
-    }).select("requestedAt").exec();
+    })
+      .select("requestedAt")
+      .exec();
     const cancellationAlreadyRequested =
       !!cancellationJob &&
       (!data.paid_at ||
@@ -1691,12 +1802,16 @@ export class PaymentService {
       if (cancellationAlreadyRequested) {
         await this.repository.updatePayment(existing._id, {
           $set: {
-            "metadata.billingCancellationRequestedAt": cancellationJob!.requestedAt,
+            "metadata.billingCancellationRequestedAt":
+              cancellationJob!.requestedAt,
             "metadata.manualReconciliationRequired": true,
             "metadata.reconciliationReason": "charge_after_service_approval",
           },
         });
-        await alertAdminsOfPostApprovalCharge(subscription.plan, data.reference);
+        await alertAdminsOfPostApprovalCharge(
+          subscription.plan,
+          data.reference,
+        );
       }
       await this.applyProviderTransaction(data);
       return;
@@ -1717,7 +1832,8 @@ export class PaymentService {
         ...(cancellationAlreadyRequested
           ? {
               metadata: {
-                billingCancellationRequestedAt: cancellationJob?.requestedAt || new Date(),
+                billingCancellationRequestedAt:
+                  cancellationJob?.requestedAt || new Date(),
                 manualReconciliationRequired: true,
                 reconciliationReason: "charge_after_service_approval",
               },
@@ -1795,6 +1911,14 @@ export class PaymentService {
     if (!payment) throw new NotFoundError("Payment not found");
     return payment;
   }
+
+  async getOperationalStatus() {
+    const [webhook, billing] = await Promise.all([
+      this.repository.getWebhookAndOutboxStatus(),
+      new BillingRepository().listOperationalStatus(new Date()),
+    ]);
+    return { ...webhook, billing };
+  }
 }
 
 const PAYMENT_WORKER_LEASE_NAME = "paystack-webhook-and-notification-worker";
@@ -1846,6 +1970,9 @@ export function startPaystackWebhookWorker(): void {
   let running = false;
   const ownerToken = uuidv4();
   const service = new PaymentService();
+  const billing = new BillingService((data) =>
+    service.applyProviderTransaction(data),
+  );
   const poll = async () => {
     if (running) return;
     running = true;
@@ -1866,6 +1993,10 @@ export function startPaystackWebhookWorker(): void {
         if (!(await service.processNextPaymentNotification())) break;
         if (!(await renewPaymentWorkerLease(ownerToken))) return;
       }
+      // Billing uses the same 30-second Mongo worker cadence and only runs while this
+      // process owns the global lease; the per-plan claim remains the final concurrency gate.
+      if (await billing.processNextDueCharge())
+        await renewPaymentWorkerLease(ownerToken);
     } catch (error) {
       // Keep a transient job/database error from terminating future polling cycles.
       logger.error({ error }, "Paystack webhook worker failed");
@@ -1888,6 +2019,7 @@ export async function initializePaystackWebhookPersistence(): Promise<void> {
   // Ensure uniqueness and queue/TTL indexes exist before the worker starts claiming jobs.
   await PaystackEvent.createIndexes();
   await Payment.createIndexes();
+  await new BillingRepository().ensureIndexes();
   await PaymentNotificationOutbox.createIndexes();
   await PaymentWorkerLease.createIndexes();
   // Ensure the per-plan lock key is unique before requests attempt atomic checkout claims.

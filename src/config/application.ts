@@ -53,6 +53,8 @@ export const env = {
   SUPER_ADMIN_EMAIL: process.env.SUPER_ADMIN_EMAIL || "",
 
   PAYSTACK_SECRET_KEY: process.env.PAYSTACK_SECRET_KEY || "",
+
+  PAYSTACK_AUTH_ENCRYPTION_KEY: process.env.PAYSTACK_AUTH_ENCRYPTION_KEY || "",
   PAYSTACK_WEBHOOK_SECRETS: process.env.PAYSTACK_WEBHOOK_SECRETS || "",
   PAYSTACK_WEBHOOK_TOLERANCE_SECONDS: numberEnv(
     "PAYSTACK_WEBHOOK_TOLERANCE_SECONDS",
@@ -76,6 +78,9 @@ if (env.NODE_ENV === "production") {
   }
   if (!env.PAYSTACK_CALLBACK_URL) {
     throw new Error("PAYSTACK_CALLBACK_URL is required in production");
+  }
+  if (!/^[a-f0-9]{64}$/i.test(env.PAYSTACK_AUTH_ENCRYPTION_KEY)) {
+    throw new Error("PAYSTACK_AUTH_ENCRYPTION_KEY must be a 32-byte hex key in production");
   }
   if (!env.FRONTEND_URL || env.FRONTEND_URL.includes("localhost")) {
     throw new Error(

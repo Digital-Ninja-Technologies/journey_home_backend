@@ -50,6 +50,13 @@ export interface IPlan extends Document {
   status: PlanStatus;
   coverageStatus: CoverageStatus;
   lastPaymentAt?: Date;
+  billingClaimToken?: string;
+  billingLeaseUntil?: Date;
+  billingVersion?: number;
+  billingAnchorDate?: Date;
+  billingCycleExhausted?: string;
+  billingRetryAt?: Date;
+  billingCycleExhaustedFor?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -142,10 +149,18 @@ const PlanSchema = new Schema<IPlan>(
     },
 
     lastPaymentAt: { type: Date },
+    // A per-target lease prevents two Render workers from initiating the same scheduled charge.
+    billingClaimToken: { type: String }, billingLeaseUntil: { type: Date }, billingVersion: { type: Number, default: 0 },
+    billingAnchorDate: { type: Date },
+    // Keep an exhausted cycle visible and prevent the poller from creating attempts forever.
+    billingCycleExhausted: { type: String },
+    billingRetryAt: { type: Date },
+    billingCycleExhaustedFor: { type: Date },
   },
   { timestamps: true },
 );
 
 PlanSchema.index({ owner: 1, createdAt: -1 });
+PlanSchema.index({ status: 1, nextPaymentDate: 1, billingLeaseUntil: 1 });
 
 export const Plan = mongoose.model<IPlan>("Plan", PlanSchema);

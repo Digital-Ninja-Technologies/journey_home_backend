@@ -27,8 +27,8 @@ export class PlanService {
 
     const packageDetails = this.packages.toSnapshot(pkg);
 
-    if (!pkg.paystackPlanCode || pkg.paystackPlanStatus !== "ready")
-      throw new BadRequestError("Package subscription setup is incomplete");
+    // Package catalog entries may retain their legacy Paystack plan metadata, but local
+    // target creation no longer depends on a provider subscription being configured.
     const startDate = new Date();
 
     // Keep plan creation transactional.
