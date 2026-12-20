@@ -162,5 +162,9 @@ const PlanSchema = new Schema<IPlan>(
 
 PlanSchema.index({ owner: 1, createdAt: -1 });
 PlanSchema.index({ status: 1, nextPaymentDate: 1, billingLeaseUntil: 1 });
+PlanSchema.index(
+  { status: 1, nextPaymentDate: 1, billingRetryAt: 1, billingLeaseUntil: 1 },
+  { name: "billing_due_retry_claim" },
+);
 
 export const Plan = mongoose.model<IPlan>("Plan", PlanSchema);

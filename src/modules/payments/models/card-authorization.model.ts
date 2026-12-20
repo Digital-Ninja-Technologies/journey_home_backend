@@ -13,6 +13,7 @@ export interface ICardAuthorization {
   last4?: string;
   expMonth?: string;
   expYear?: string;
+  providerDetails?: Record<string, unknown>;
   active: boolean;
   updatedAt: Date;
 }
@@ -43,6 +44,8 @@ const schema = new Schema<ICardAuthorization>(
     expMonth: String,
 
     expYear: String,
+    // Keep provider authorization context while the actual authorization code remains encrypted separately.
+    providerDetails: { type: Schema.Types.Mixed },
     
     active: { type: Boolean, default: true },
   },

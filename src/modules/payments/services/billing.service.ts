@@ -285,9 +285,11 @@ export class BillingService {
       return;
     }
     if (response.paused) {
-      await this.repository.setPaymentFields(payment._id, {
-        $set: { "metadata.requiresCustomerAction": true, "metadata.authorizationUrl": response.authorization_url },
-      });
+      if (!response.authorization_url) {
+        logger.error({ paymentId: payment._id.toString() }, "Paystack paused a recurring charge without an authorization URL");
+        return;
+      }
+      await this.repository.markAttemptRequiresCustomerAction(payment, response.authorization_url);
       return;
     }
     const resultStatus = String(response.status || "").toLowerCase();

@@ -6,6 +6,7 @@ export enum NotificationEvent {
   INITIAL_PAYMENT_FAILURE = "InitialPaymentFailure",
   RECURRING_PAYMENT_SUCCESS = "RecurringPaymentSuccess",
   RECURRING_PAYMENT_FAILURE = "RecurringPaymentFailure",
+  RECURRING_PAYMENT_ACTION_REQUIRED = "RecurringPaymentActionRequired",
   UPCOMING_CONTRIBUTION = "UpcomingContribution",
   GRACE_PERIOD_STARTED = "GracePeriodStarted",
   PAYMENT_OVERDUE = "PaymentOverdue",
@@ -48,6 +49,8 @@ export interface INotification extends Document {
   message: string;
   event: NotificationEvent;
   dedupeKey: string;
+  actionUrl?: string;
+  actionLabel?: string;
   channel: NotificationChannel;
   isRead: boolean;
   createdAt: Date;
@@ -60,6 +63,8 @@ const NotificationSchema = new Schema<INotification>(
     message: { type: String, required: true, trim: true, maxlength: 2000 },
     event: { type: String, enum: Object.values(NotificationEvent), required: true },
     dedupeKey: { type: String, required: true, unique: true },
+    actionUrl: { type: String },
+    actionLabel: { type: String },
     channel: { type: String, enum: Object.values(NotificationChannel), required: true, default: NotificationChannel.IN_APP },
     isRead: { type: Boolean, default: false, index: true },
   },

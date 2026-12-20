@@ -242,9 +242,15 @@ export class PaystackService {
     reference: string;
   }> {
     // No plan is passed for target-based billing: plan codes create provider subscriptions.
-    return this.request("initialize checkout", () =>
+    const result = await this.request<{
+      authorization_url: string;
+      access_code: string;
+      reference: string;
+    }>("initialize checkout", () =>
       this.client.post("/transaction/initialize", payload),
     );
+    this.assertCheckoutUrl(result.authorization_url);
+    return result;
   }
 
   async chargeAuthorization(payload: {
@@ -258,40 +264,25 @@ export class PaystackService {
     PaystackTransactionData & { paused?: boolean; authorization_url?: string }
   > {
     // Paystack returns either a transaction result or a paused 2FA authorization flow.
-    return this.request("charge saved card authorization", () =>
+    const result = await this.request<
+      PaystackTransactionData & { paused?: boolean; authorization_url?: string }
+    >("charge saved card authorization", () =>
       this.client.post("/transaction/charge_authorization", payload),
     );
+    if (result.paused) this.assertCheckoutUrl(result.authorization_url);
+    return result;
   }
 
-  async getSubscriptionManageLink(code: string): Promise<string> {
-    const result = await this.request<{ link?: string }>(
-      "generate subscription payment method update link",
-      () =>
-        this.client.get(
-          `/subscription/${encodeURIComponent(code)}/manage/link`,
-        ),
-    );
-    if (typeof result.link !== "string") {
-      throw new BadRequestError(
-        "Paystack did not return a subscription management link",
-      );
-    }
-    let link: URL;
+  private assertCheckoutUrl(value?: string): asserts value is string {
+    let url: URL;
     try {
-      link = new URL(result.link);
+      url = new URL(value || "");
     } catch {
-      throw new BadRequestError("Paystack returned an invalid management link");
+      throw new BadRequestError("Paystack returned an invalid checkout URL");
     }
-    if (
-      link.protocol !== "https:" ||
-      !(
-        link.hostname === "paystack.com" ||
-        link.hostname.endsWith(".paystack.com")
-      )
-    ) {
-      throw new BadRequestError("Paystack returned an unsafe management link");
+    if (url.protocol !== "https:" || url.hostname !== "checkout.paystack.com") {
+      throw new BadRequestError("Paystack returned an unsafe checkout URL");
     }
-    return link.toString();
   }
 
   async createPlan(payload: {

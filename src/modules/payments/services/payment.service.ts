@@ -5,11 +5,7 @@ import { ConflictError } from "../../../common/errors/ConflictError";
 import { UnauthorizedError } from "../../../common/errors/UnauthorizedError";
 import { ForbiddenError } from "../../../common/errors/ForbiddenError";
 import { NotFoundError } from "../../../common/errors/NotFoundError";
-import {
-  PlanStatus,
-  Plan,
-  CoverageStatus,
-} from "../../plans/models/plan.model";
+import { PlanStatus } from "../../plans/models/plan.model";
 import {
   Notification,
   NotificationEvent,
@@ -39,19 +35,14 @@ import {
 } from "../../plans/services/date.service";
 import crypto from "crypto";
 import { logger } from "../../../common/logger/logger";
-import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
-import { PaystackEvent } from "../models/paystack-event.model";
-import { Payment } from "../models/payment.model";
-import { PaymentWorkerLease } from "../models/payment-worker-lease.model";
 import { IPaymentCheckoutLock } from "../models/payment-checkout-lock.model";
-import { PaymentCheckoutLock } from "../models/payment-checkout-lock.model";
-import { SubscriptionCancellationOutbox } from "../models/subscription-cancellation-outbox.model";
 import { requestSubscriptionCancellation } from "./subscription-cancellation.service";
 import { BillingService } from "./billing.service";
 
 const MAX_NOTIFICATION_ATTEMPTS = 10;
 const INITIAL_CHECKOUT_URL_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
 const COMPLETED_RECORD_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+const CARD_AUTHORIZATION_CREDIT_MINOR = 5_000;
 
 async function alertAdminsOfPostApprovalCharge(
   planId: Types.ObjectId,
@@ -157,6 +148,109 @@ export class PaymentService {
           { error, planId, fencingVersion: lock.fencingVersion },
           "Could not release initial checkout lock",
         );
+      }
+    }
+  }
+
+  async initializeCardAuthorizationUpdate(planId: string, ownerId: string) {
+    const plan = await this.repository.findPlanForOwner(planId, ownerId);
+    if (!plan) throw new NotFoundError("Plan not found");
+    if (plan.currency !== "NGN") {
+      throw new BadRequestError("Card update checkout is currently available for NGN plans only");
+    }
+    const lock = await this.acquireInitialCheckoutLock(`card-update:${plan._id}`);
+    try {
+    const existing = await this.repository.findLatestCardAuthorizationUpdate(plan._id, ownerId);
+    const existingUrl = existing?.metadata?.authorizationUrl;
+    const initializedAt = existing?.metadata?.checkoutInitializedAt;
+    const initializedDate = initializedAt ? new Date(String(initializedAt)) : undefined;
+    if (
+      existing?.status === PaymentStatus.PENDING &&
+      typeof existingUrl === "string" &&
+      initializedDate &&
+      !Number.isNaN(initializedDate.getTime()) &&
+      Date.now() - initializedDate.getTime() < INITIAL_CHECKOUT_URL_MAX_AGE_MS
+    ) {
+      return {
+        paymentId: existing._id,
+        reference: existing.providerReference || existing.reference,
+        authorizationUrl: existingUrl,
+        accessCode: String(existing.metadata?.accessCode || ""),
+        amount: existing.amount,
+        currency: existing.currency,
+        amountCreditedToPlan: existing.amount,
+      };
+    }
+    if (existing?.status === PaymentStatus.PENDING) {
+      await this.repository.updatePayment(existing._id, {
+        $set: {
+          status: PaymentStatus.FAILED,
+          failureMessage: "Card authorization checkout expired",
+          processedAt: new Date(),
+        },
+      });
+    }
+    const user = await this.repository.findUserEmail(ownerId);
+    if (!user?.email) throw new NotFoundError("Account email not found");
+
+    const payment = await this.repository.createPayment({
+      owner: plan.owner,
+      plan: plan._id,
+      amount: CARD_AUTHORIZATION_CREDIT_MINOR,
+      currency: "NGN",
+      reference: this.reference("jh_card_update"),
+      provider: PaymentProvider.PAYSTACK,
+      purpose: PaymentPurpose.CARD_UPDATE,
+      status: PaymentStatus.PENDING,
+      metadata: { cardAuthorizationUpdate: true, creditedToPlan: true },
+    });
+
+    try {
+      const initialized = await new PaystackService().initializeTransaction({
+        email: user.email,
+        amount: payment.amount,
+        currency: payment.currency,
+        reference: payment.reference,
+        callback_url: env.PAYSTACK_CALLBACK_URL,
+        channels: ["card"],
+        metadata: {
+          planId: plan._id.toString(),
+          paymentId: payment._id.toString(),
+          purpose: PaymentPurpose.CARD_UPDATE,
+        },
+      });
+      await this.repository.updatePayment(payment._id, {
+        $set: {
+          providerReference: initialized.reference,
+          "metadata.authorizationUrl": initialized.authorization_url,
+          "metadata.accessCode": initialized.access_code,
+          "metadata.checkoutInitializedAt": new Date(),
+        },
+      });
+      return {
+        paymentId: payment._id,
+        reference: initialized.reference,
+        authorizationUrl: initialized.authorization_url,
+        accessCode: initialized.access_code,
+        amount: payment.amount,
+        currency: payment.currency,
+        amountCreditedToPlan: payment.amount,
+      };
+    } catch (error) {
+      await this.repository.updatePayment(payment._id, {
+        $set: {
+          status: PaymentStatus.FAILED,
+          failureMessage: "Card authorization checkout could not be initialized",
+          processedAt: new Date(),
+        },
+      });
+      throw error;
+    }
+    } finally {
+      try {
+        await this.repository.releaseInitialCheckoutLock(lock);
+      } catch (error) {
+        logger.warn({ error, planId, fencingVersion: lock.fencingVersion }, "Could not release card update checkout lock");
       }
     }
   }
@@ -481,10 +575,21 @@ export class PaymentService {
       throw new BadRequestError("Payment verification mismatch");
     }
 
-    // Save a reusable card only after Paystack confirms a successful card transaction. Encryption
-    // is authenticated (AES-GCM); exact checkout email is retained because Paystack binds it to AUTH.
+    // Validate status and payment identity before persisting any authorization data.
+    if (typeof providerData.status !== "string" || !providerData.status.trim())
+      throw new BadRequestError("Provider transaction status is missing");
+    const status = providerData.status.toLowerCase();
+    const successful = status === "success";
+    const definitiveFailure = status === "failed" || status === "reversed";
+    const nonFinal = ["pending", "abandoned", "ongoing", "processing", "queued"].includes(status);
+    if (!successful && !definitiveFailure && !nonFinal)
+      throw new BadRequestError(`Unsupported Paystack transaction status: ${providerData.status}`);
+    let reusableAuthorizationSaved = false;
+
+    // Save a reusable card only after Paystack confirms a successful matching card transaction.
+    // Encryption is authenticated (AES-GCM); exact checkout email is retained because Paystack binds it to AUTH.
     if (
-      providerData.status?.toLowerCase() === "success" &&
+      successful &&
       providerData.authorization?.authorization_code
     ) {
       const auth = providerData.authorization;
@@ -536,41 +641,16 @@ export class PaymentService {
               last4: auth.last4,
               expMonth: auth.exp_month,
               expYear: auth.exp_year,
+              providerDetails: Object.fromEntries(
+                Object.entries(auth).filter(([key]) => key !== "authorization_code"),
+              ),
               active: true,
             });
+          if (email) reusableAuthorizationSaved = true;
         }
       }
     }
 
-    // The provider reference must identify the same exact charge amount and currency that we originally requested.
-    if (
-      providerData.amount !== payment.amount ||
-      providerData.currency !== payment.currency
-    ) {
-      throw new BadRequestError("Payment verification mismatch");
-    }
-
-    // Map provider statuses into final outcomes and retryable/non-final outcomes explicitly.
-    if (typeof providerData.status !== "string" || !providerData.status.trim())
-      throw new BadRequestError("Provider transaction status is missing");
-
-    const status = providerData.status.toLowerCase();
-    const successful = status === "success";
-
-    const definitiveFailure = status === "failed" || status === "reversed";
-
-    const nonFinal =
-      status === "pending" ||
-      status === "abandoned" ||
-      status === "ongoing" ||
-      status === "processing" ||
-      status === "queued";
-    
-    if (!successful && !definitiveFailure && !nonFinal)
-      throw new BadRequestError(
-        `Unsupported Paystack transaction status: ${providerData.status}`,
-      );
-    
     // Successful payments are immutable here: a later reversal suspends coverage and updates plan and payment status
     if (payment.status === PaymentStatus.SUCCESSFUL) {
       if (status === "reversed") {
@@ -595,33 +675,20 @@ export class PaymentService {
               session,
             );
             if (plan && plan.totalContributedAmount >= current.amount) {
-              const adjusted = await Plan.updateOne(
-                {
-                  _id: current.plan,
-                  totalContributedAmount: { $gte: current.amount },
-                },
-                {
-                  $inc: { totalContributedAmount: -current.amount },
-                  $set: { coverageStatus: CoverageStatus.UNDER_REVIEW },
-                },
-                { session },
-              ).exec();
+              const adjusted = await this.repository.applyProviderReversalToPlan(
+                current.plan,
+                current.amount,
+                session,
+              );
               contributionAdjustmentApplied = adjusted.modifiedCount === 1;
             }
 
             if (plan && !contributionAdjustmentApplied) {
-              await Plan.updateOne(
-                { _id: current.plan },
-                { $set: { coverageStatus: CoverageStatus.UNDER_REVIEW } },
-                { session },
-              ).exec();
+              await this.repository.markPlanUnderReview(current.plan, session);
             }
 
             reconciliationRequired = !contributionAdjustmentApplied;
-            await Payment.updateOne(
-              { _id: current._id, status: PaymentStatus.SUCCESSFUL },
-              {
-                $set: {
+            await this.repository.markPaymentReversed(current._id, {
                   status: PaymentStatus.FAILED,
                   failureMessage:
                     providerData.gateway_response ||
@@ -642,10 +709,7 @@ export class PaymentService {
                           "reversal_contribution_adjustment_failed",
                       }
                     : {}),
-                },
-              },
-              { session },
-            ).exec();
+                }, session);
           });
         } finally {
           await session.endSession();
@@ -759,7 +823,9 @@ export class PaymentService {
                     plan.startDate,
                   plan.nextPaymentDate || plan.startDate,
                 )
-              : addOneMonthPreservingBillingDay(paymentDate);
+              : updated.purpose === PaymentPurpose.INITIAL
+                ? addOneMonthPreservingBillingDay(paymentDate)
+                : undefined;
 
           let shouldActivateSubscription =
             updated.purpose === PaymentPurpose.RECURRING;
@@ -861,7 +927,7 @@ export class PaymentService {
                 );
               }
             }
-          } else {
+          } else if (updated.purpose === PaymentPurpose.RECURRING) {
             // Recurring payments continue to add a contribution after the initial payment established the plan.
             await this.repository.updatePlanAfterPayment(
               plan._id,
@@ -870,6 +936,27 @@ export class PaymentService {
               paymentDate,
               session,
             );
+          } else if (updated.purpose === PaymentPurpose.CARD_UPDATE) {
+            await this.repository.creditCardAuthorizationContribution(
+              plan._id,
+              updated.amount,
+              paymentDate,
+              session,
+            );
+            if (!reusableAuthorizationSaved) {
+              reconciliationRequired = true;
+              await this.repository.updatePayment(
+                updated._id,
+                {
+                  $set: {
+                    "metadata.manualReconciliationRequired": true,
+                    "metadata.reconciliationReason":
+                      "card_update_authorization_not_reusable",
+                  },
+                },
+                session,
+              );
+            }
           }
 
           if (shouldActivateSubscription) {
@@ -903,19 +990,26 @@ export class PaymentService {
           : successful
             ? updated.purpose === PaymentPurpose.INITIAL
               ? "Initial contribution confirmed"
-              : "Plan contribution received"
+              : updated.purpose === PaymentPurpose.CARD_UPDATE
+                ? "Card updated and contribution credited"
+                : "Plan contribution received"
             : updated.purpose === PaymentPurpose.INITIAL
               ? "Initial contribution needs attention"
-              : "Scheduled contribution could not be collected";
+              : updated.purpose === PaymentPurpose.CARD_UPDATE
+                ? "Card update could not be completed"
+                : "Scheduled contribution could not be collected";
         const notificationMessage = reconciliationRequired
-          ? `${amount} was received, but another initial payment already claimed this plan. The extra charge is being reviewed; your total contribution was not increased twice.`
+          ? updated.purpose === PaymentPurpose.CARD_UPDATE
+            ? `${amount} was credited to your plan, but Paystack did not return a reusable card authorization. Your previous card remains active; please try updating it again or contact support.`
+            : `${amount} was received, but another initial payment already claimed this plan. The extra charge is being reviewed; your total contribution was not increased twice.`
           : successful
-            ? `${amount} was confirmed for your plan. Your contribution history has been updated.`
-            : `We could not confirm ${amount} for your plan. Please review the payment status or contact support if you need help.`;
-        await PaymentNotificationOutbox.updateOne(
-          { dedupeKey: `${updated._id}:${event}` },
-          {
-            $setOnInsert: {
+            ? updated.purpose === PaymentPurpose.CARD_UPDATE
+              ? `${amount} was credited to your plan and your reusable card was updated.`
+              : `${amount} was confirmed for your plan. Your contribution history has been updated.`
+            : updated.purpose === PaymentPurpose.CARD_UPDATE
+              ? `We could not complete the ${amount} card update charge. Your existing card remains active.`
+              : `We could not confirm ${amount} for your plan. Please review the payment status or contact support if you need help.`;
+        await this.repository.enqueuePaymentNotification({
               dedupeKey: `${updated._id}:${event}`,
               userId: updated.owner,
               event,
@@ -925,10 +1019,7 @@ export class PaymentService {
               attempts: 0,
               emailStatus: "Pending",
               inAppStatus: "Pending",
-            },
-          },
-          { upsert: true, session },
-        );
+            }, session);
       });
     } finally {
       // Release the session whether the transaction succeeds or fails.
@@ -1161,48 +1252,19 @@ export class PaymentService {
     // Claim one ready or lease-expired notification. The atomic update increments attempts and prevents duplicate workers.
     const now = new Date();
     const lockToken = uuidv4();
-    const item = await PaymentNotificationOutbox.findOneAndUpdate(
-      {
-        $or: [
-          {
-            status: "Pending",
-            attempts: { $lt: MAX_NOTIFICATION_ATTEMPTS },
-            $or: [
-              { nextAttemptAt: { $exists: false } },
-              { nextAttemptAt: { $lte: now } },
-            ],
-          },
-          {
-            status: "Failed",
-            attempts: { $lt: MAX_NOTIFICATION_ATTEMPTS },
-            $or: [
-              { nextAttemptAt: { $exists: false } },
-              { nextAttemptAt: { $lte: now } },
-            ],
-          },
-          { status: "Processing", leaseExpiresAt: { $lte: now } },
-        ],
-      },
-      {
-        $set: {
-          status: "Processing",
-          lockToken,
-          leaseExpiresAt: new Date(now.getTime() + 120_000),
-        },
-        $inc: { attempts: 1 },
-      },
-      { sort: { createdAt: 1 }, returnDocument: "after" },
-    ).exec();
+    const item = await this.repository.claimPaymentNotification(
+      now,
+      lockToken,
+      MAX_NOTIFICATION_ATTEMPTS,
+      120_000,
+    );
     if (!item) return false;
     // The retry limit is a safety cap; exhausted rows remain available for investigation.
     if (item.attempts > MAX_NOTIFICATION_ATTEMPTS) {
-      await PaymentNotificationOutbox.updateOne(
-        { _id: item._id, lockToken },
-        {
+      await this.repository.updatePaymentNotification(item._id, lockToken, {
           $set: { status: "Exhausted" },
           $unset: { lockToken: 1, leaseExpiresAt: 1, nextAttemptAt: 1 },
-        },
-      ).exec();
+        });
       logger.error(
         { outboxId: item._id.toString(), attempts: item.attempts },
         "Payment notification exceeded its retry limit and requires review",
@@ -1212,34 +1274,14 @@ export class PaymentService {
     try {
       // Track email and in-app delivery separately so a retry only repeats the channel that still needs work.
       const notifications = new NotificationService();
-      // Generate a fresh hosted URL only for the email attempt; the secret token is never persisted or logged.
-      let actionUrl: string | undefined;
-      const needsUpdateLink = [
-        NotificationEvent.PAYMENT_METHOD_EXPIRING,
-        NotificationEvent.PAYMENT_METHOD_UPDATE_REQUIRED,
-      ].includes(item.event);
-      if (
-        needsUpdateLink &&
-        (item.emailStatus === "Pending" || item.emailStatus === "Failed")
-      ) {
-        if (!item.providerSubscriptionCode) {
-          throw new Error(
-            "Payment method notification has no Paystack subscription code",
-          );
-        }
-        // Generate a fresh hosted URL only for the email attempt; the secret token is never persisted or logged.
-        actionUrl = await new PaystackService().getSubscriptionManageLink(
-          item.providerSubscriptionCode,
-        );
-      }
       const content = {
         userId: item.userId.toString(),
         event: item.event,
         dedupeKey: item.dedupeKey,
         title: item.title,
         message: item.message,
-        actionUrl,
-        actionLabel: actionUrl ? "Update payment method" : undefined,
+        actionUrl: item.actionUrl,
+        actionLabel: item.actionUrl ? "Authorize payment" : undefined,
       };
       let emailStatus = item.emailStatus;
       // Email providers may fail or be disabled; persist the channel result before attempting in-app delivery.
@@ -1252,41 +1294,30 @@ export class PaymentService {
             : result === "skipped"
               ? "Skipped"
               : "Failed";
-        await PaymentNotificationOutbox.updateOne(
-          { _id: item._id, lockToken },
-          { $set: { emailStatus } },
-        ).exec();
+        await this.repository.updatePaymentNotification(item._id, lockToken, { $set: { emailStatus } });
       }
       // The notification service uses the dedupe key to make in-app creation safe to retry.
       if (item.inAppStatus !== "Sent") {
         await notifications.createInAppNotification(content);
-        await PaymentNotificationOutbox.updateOne(
-          { _id: item._id, lockToken },
-          { $set: { inAppStatus: "Sent" } },
-        ).exec();
+        await this.repository.updatePaymentNotification(item._id, lockToken, { $set: { inAppStatus: "Sent" } });
       }
       if (emailStatus === "Failed")
         throw new Error("Payment notification email delivery failed");
       // Retain successful outbox rows temporarily for diagnostics, then let the TTL index clean them up.
-      await PaymentNotificationOutbox.updateOne(
-        { _id: item._id, lockToken },
-        {
+      await this.repository.updatePaymentNotification(item._id, lockToken, {
           $set: {
             status: "Sent",
             expiresAt: new Date(Date.now() + COMPLETED_RECORD_RETENTION_MS),
           },
           $unset: { lockToken: 1, leaseExpiresAt: 1, nextAttemptAt: 1 },
-        },
-      ).exec();
+        });
     } catch (error) {
       // Retry with capped exponential backoff; after the maximum attempts, require manual review instead.
       const delay = Math.min(
         60_000 * 2 ** Math.min(item.attempts - 1, 6),
         3_600_000,
       );
-      await PaymentNotificationOutbox.updateOne(
-        { _id: item._id, lockToken },
-        {
+      await this.repository.updatePaymentNotification(item._id, lockToken, {
           $set: {
             status:
               item.attempts >= MAX_NOTIFICATION_ATTEMPTS
@@ -1303,8 +1334,7 @@ export class PaymentService {
               ? { nextAttemptAt: 1 }
               : {}),
           },
-        },
-      ).exec();
+        });
       logger.error(
         { error, outboxId: item._id.toString() },
         item.attempts >= MAX_NOTIFICATION_ATTEMPTS
@@ -1378,10 +1408,7 @@ export class PaymentService {
           });
           const dedupeKey = `subscription-card-expiring:${local._id}:${year}-${month}`;
           // Insert one durable notification job per subscription and expiry month; webhook redeliveries are harmless.
-          await PaymentNotificationOutbox.updateOne(
-            { dedupeKey },
-            {
-              $setOnInsert: {
+          await this.repository.enqueuePaymentNotification({
                 dedupeKey,
                 userId: local.owner,
                 event: NotificationEvent.PAYMENT_METHOD_EXPIRING,
@@ -1392,10 +1419,7 @@ export class PaymentService {
                 attempts: 0,
                 emailStatus: "Pending",
                 inAppStatus: "Pending",
-              },
-            },
-            { upsert: true },
-          ).exec();
+              });
         }
         event.status = "Processed";
       } else if (payload.event === "subscription.create") {
@@ -1667,10 +1691,7 @@ export class PaymentService {
               currency: data.currency!,
             }).format(data.amount! / 100);
             const dedupeKey = `subscription-payment-method-update:${local._id}:${data.invoice_code}`;
-            await PaymentNotificationOutbox.updateOne(
-              { dedupeKey },
-              {
-                $setOnInsert: {
+            await this.repository.enqueuePaymentNotification({
                   dedupeKey,
                   userId: local.owner,
                   event: NotificationEvent.PAYMENT_METHOD_UPDATE_REQUIRED,
@@ -1681,10 +1702,7 @@ export class PaymentService {
                   attempts: 0,
                   emailStatus: "Pending",
                   inAppStatus: "Pending",
-                },
-              },
-              { upsert: true },
-            ).exec();
+                });
           }
         } else
           throw new BadRequestError(
@@ -1777,11 +1795,7 @@ export class PaymentService {
       throw new BadRequestError(
         "Verified recurring transaction does not match the linked plan amount and currency",
       );
-    const cancellationJob = await SubscriptionCancellationOutbox.findOne({
-      planId: subscription.plan,
-    })
-      .select("requestedAt")
-      .exec();
+    const cancellationJob = await this.repository.getCancellationRequest(subscription.plan);
     const cancellationAlreadyRequested =
       !!cancellationJob &&
       (!data.paid_at ||
@@ -1928,41 +1942,20 @@ const PAYMENT_WORKER_LEASE_MS = 90_000;
 async function acquirePaymentWorkerLease(ownerToken: string): Promise<boolean> {
   // Take over only when the lease expired or this process already owns it.
   const now = new Date();
-  const lease = await PaymentWorkerLease.findOneAndUpdate(
-    {
-      name: PAYMENT_WORKER_LEASE_NAME,
-      $or: [{ ownerToken }, { expiresAt: { $lte: now } }],
-    },
-    {
-      $set: {
-        ownerToken,
-        expiresAt: new Date(now.getTime() + PAYMENT_WORKER_LEASE_MS),
-      },
-    },
-    { returnDocument: "after" },
-  ).exec();
-  if (lease) return true;
-  try {
-    // The unique lease name lets one process create the first lease; duplicate-key means another process won.
-    await PaymentWorkerLease.create({
-      name: PAYMENT_WORKER_LEASE_NAME,
-      ownerToken,
-      expiresAt: new Date(now.getTime() + PAYMENT_WORKER_LEASE_MS),
-    });
-    return true;
-  } catch (error) {
-    if ((error as { code?: number }).code === 11000) return false;
-    throw error;
-  }
+  return new PaymentRepository().claimPaymentWorkerLease(
+    PAYMENT_WORKER_LEASE_NAME,
+    ownerToken,
+    now,
+    PAYMENT_WORKER_LEASE_MS,
+  );
 }
 
 async function renewPaymentWorkerLease(ownerToken: string): Promise<boolean> {
-  // Renew only if the stored owner still matches; otherwise this worker must stop claiming jobs.
-  const result = await PaymentWorkerLease.updateOne(
-    { name: PAYMENT_WORKER_LEASE_NAME, ownerToken },
-    { $set: { expiresAt: new Date(Date.now() + PAYMENT_WORKER_LEASE_MS) } },
-  ).exec();
-  return result.matchedCount === 1;
+  return new PaymentRepository().renewPaymentWorkerLease(
+    PAYMENT_WORKER_LEASE_NAME,
+    ownerToken,
+    new Date(Date.now() + PAYMENT_WORKER_LEASE_MS),
+  );
 }
 
 export function startPaystackWebhookWorker(): void {
@@ -2010,19 +2003,7 @@ export function startPaystackWebhookWorker(): void {
 }
 
 export async function initializePaystackWebhookPersistence(): Promise<void> {
-  // Create the outbox collection explicitly; code 48 means it already exists and is safe to continue.
-  try {
-    await PaymentNotificationOutbox.createCollection();
-  } catch (error) {
-    if ((error as { code?: number }).code !== 48) throw error;
-  }
-  // Ensure uniqueness and queue/TTL indexes exist before the worker starts claiming jobs.
-  await PaystackEvent.createIndexes();
-  await Payment.createIndexes();
+  // Persistence setup is delegated to repositories so schema and index interactions stay out of services.
+  await new PaymentRepository().ensureWorkerPersistence();
   await new BillingRepository().ensureIndexes();
-  await PaymentNotificationOutbox.createIndexes();
-  await PaymentWorkerLease.createIndexes();
-  // Ensure the per-plan lock key is unique before requests attempt atomic checkout claims.
-  await PaymentCheckoutLock.createIndexes();
-  await Notification.createIndexes();
 }

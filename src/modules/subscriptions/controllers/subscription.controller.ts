@@ -27,22 +27,4 @@ export class SubscriptionController {
     }
   };
   
-  updatePaymentMethodLink = async (
-    req: Request,
-    res: Response,
-    next: NextFunction,
-  ) => {
-    try {
-      successResponse(
-        res,
-        "Payment method update link generated",
-        await this.service.createPaymentMethodUpdateLink(
-          String(req.params.id),
-          req.user!.userId,
-        ),
-      );
-    } catch (error) {
-      next(error);
-    }
-  };
 }

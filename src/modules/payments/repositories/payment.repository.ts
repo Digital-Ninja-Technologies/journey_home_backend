@@ -13,7 +13,13 @@ import {
   IPayment,
 } from "../models/payment.model";
 import { PaystackEvent } from "../models/paystack-event.model";
-import { PaymentNotificationOutbox } from "../models/payment-notification-outbox.model";
+import {
+  IPaymentNotificationOutbox,
+  PaymentNotificationOutbox,
+} from "../models/payment-notification-outbox.model";
+import { PaymentWorkerLease } from "../models/payment-worker-lease.model";
+import { SubscriptionCancellationOutbox } from "../models/subscription-cancellation-outbox.model";
+import { Notification } from "../../notifications/models/notification.model";
 import { CardAuthorization, ICardAuthorization } from "../models/card-authorization.model";
 import { Package } from "../../packages/models/package.model";
 import { PageOptions, escapeRegex } from "../../../common/utils/pagination";
@@ -25,6 +31,90 @@ import {
 
 export class PaymentRepository {
   private readonly checkoutLockLeaseMs = 60_000;
+
+  async ensureWorkerPersistence(): Promise<void> {
+    try {
+      await PaymentNotificationOutbox.createCollection();
+    } catch (error) {
+      if ((error as { code?: number }).code !== 48) throw error;
+    }
+    await Promise.all([
+      PaystackEvent.createIndexes(),
+      PaymentNotificationOutbox.createIndexes(),
+      PaymentWorkerLease.createIndexes(),
+      PaymentCheckoutLock.createIndexes(),
+      Notification.createIndexes(),
+    ]);
+  }
+
+  async claimPaymentWorkerLease(name: string, ownerToken: string, now: Date, leaseMs: number): Promise<boolean> {
+    const lease = await PaymentWorkerLease.findOneAndUpdate(
+      { name, $or: [{ ownerToken }, { expiresAt: { $lte: now } }] },
+      { $set: { ownerToken, expiresAt: new Date(now.getTime() + leaseMs) } },
+      { returnDocument: "after" },
+    ).exec();
+    if (lease) return true;
+    try {
+      await PaymentWorkerLease.create({ name, ownerToken, expiresAt: new Date(now.getTime() + leaseMs) });
+      return true;
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) return false;
+      throw error;
+    }
+  }
+
+  async renewPaymentWorkerLease(name: string, ownerToken: string, expiresAt: Date): Promise<boolean> {
+    const result = await PaymentWorkerLease.updateOne(
+      { name, ownerToken },
+      { $set: { expiresAt } },
+    ).exec();
+    return result.matchedCount === 1;
+  }
+
+  claimPaymentNotification(now: Date, lockToken: string, maxAttempts: number, leaseMs: number) {
+    return PaymentNotificationOutbox.findOneAndUpdate(
+      {
+        $or: [
+          { status: { $in: ["Pending", "Failed"] }, attempts: { $lt: maxAttempts }, $or: [{ nextAttemptAt: { $exists: false } }, { nextAttemptAt: { $lte: now } }] },
+          { status: "Processing", leaseExpiresAt: { $lte: now } },
+        ],
+      },
+      { $set: { status: "Processing", lockToken, leaseExpiresAt: new Date(now.getTime() + leaseMs) }, $inc: { attempts: 1 } },
+      { sort: { createdAt: 1 }, returnDocument: "after" },
+    ).exec();
+  }
+
+  updatePaymentNotification(id: Types.ObjectId, lockToken: string, update: Record<string, unknown>) {
+    return PaymentNotificationOutbox.updateOne({ _id: id, lockToken }, update).exec();
+  }
+
+  enqueuePaymentNotification(data: Partial<IPaymentNotificationOutbox>, session?: ClientSession) {
+    return PaymentNotificationOutbox.updateOne(
+      { dedupeKey: data.dedupeKey },
+      { $setOnInsert: data },
+      { upsert: true, session },
+    ).exec();
+  }
+
+  async getCancellationRequest(planId: Types.ObjectId | string) {
+    return SubscriptionCancellationOutbox.findOne({ planId }).select("requestedAt").exec();
+  }
+
+  applyProviderReversalToPlan(planId: Types.ObjectId, amount: number, session: ClientSession) {
+    return Plan.updateOne(
+      { _id: planId, totalContributedAmount: { $gte: amount } },
+      { $inc: { totalContributedAmount: -amount }, $set: { coverageStatus: CoverageStatus.UNDER_REVIEW } },
+      { session },
+    ).exec();
+  }
+
+  markPlanUnderReview(planId: Types.ObjectId, session: ClientSession) {
+    return Plan.updateOne({ _id: planId }, { $set: { coverageStatus: CoverageStatus.UNDER_REVIEW } }, { session }).exec();
+  }
+
+  markPaymentReversed(paymentId: Types.ObjectId, fields: Record<string, unknown>, session: ClientSession) {
+    return Payment.updateOne({ _id: paymentId, status: PaymentStatus.SUCCESSFUL }, { $set: fields }, { session }).exec();
+  }
 
   saveReusableCardAuthorization(data: Partial<ICardAuthorization>) {
     return CardAuthorization.updateOne({ owner: data.owner }, { $set: data }, { upsert: true }).exec();
@@ -296,8 +386,28 @@ export class PaymentRepository {
       .exec();
   }
 
+  findLatestCardAuthorizationUpdate(plan: Types.ObjectId | string, owner: Types.ObjectId | string) {
+    return Payment.findOne({ plan, owner, purpose: PaymentPurpose.CARD_UPDATE })
+      .sort({ createdAt: -1 })
+      .exec();
+  }
+
   createPayment(data: Partial<IPayment>) {
     return Payment.create(data);
+  }
+
+  creditCardAuthorizationContribution(
+    planId: Types.ObjectId,
+    amountMinor: number,
+    paymentDate: Date,
+    session: ClientSession,
+  ) {
+    // Credit the tokenization payment without changing the plan's scheduled due date.
+    return Plan.updateOne(
+      { _id: planId },
+      { $inc: { totalContributedAmount: amountMinor }, $set: { lastPaymentAt: paymentDate } },
+      { session },
+    ).exec();
   }
 
   updatePayment(

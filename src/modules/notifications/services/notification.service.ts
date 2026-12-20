@@ -56,6 +56,11 @@ const eventCopy: Record<NotificationEvent, { title: string; message: string }> =
       message:
         "Paystack could not collect your scheduled contribution. Please check your payment method or contact support.",
     },
+    [NotificationEvent.RECURRING_PAYMENT_ACTION_REQUIRED]: {
+      title: "Authorize your scheduled payment",
+      message:
+        "Your bank needs you to approve a scheduled card payment. Complete the secure Paystack authorization to finish it.",
+    },
     [NotificationEvent.UPCOMING_CONTRIBUTION]: {
       title: "Upcoming contribution",
       message:
@@ -179,6 +184,7 @@ export class NotificationService {
       NotificationEvent.INITIAL_PAYMENT_FAILURE,
       NotificationEvent.RECURRING_PAYMENT_SUCCESS,
       NotificationEvent.RECURRING_PAYMENT_FAILURE,
+      NotificationEvent.RECURRING_PAYMENT_ACTION_REQUIRED,
       NotificationEvent.PAYMENT_OVERDUE,
       NotificationEvent.GRACE_PERIOD_STARTED,
       NotificationEvent.PAYMENT_RECOVERY_SUCCESS,
@@ -224,6 +230,8 @@ export class NotificationService {
       dedupeKey: content.dedupeKey,
       title,
       message,
+      actionUrl: content.actionUrl,
+      actionLabel: content.actionLabel,
     });
   }
 

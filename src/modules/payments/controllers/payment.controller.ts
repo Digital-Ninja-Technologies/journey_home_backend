@@ -13,6 +13,27 @@ import { UnauthorizedError } from "../../../common/errors/UnauthorizedError";
 export class PaymentController {
   private service = new PaymentService();
 
+  initializeCardAuthorizationUpdate = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      const result = await this.service.initializeCardAuthorizationUpdate(
+        String(req.params.planId),
+        req.user!.userId,
+      );
+      successResponse(
+        res,
+        "Card update checkout initialized. The NGN 50 payment will be credited to your plan.",
+        result,
+        201,
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
   initializeInitial = async (
     req: Request,
     res: Response,

@@ -44,6 +44,8 @@ export class NotificationRepository {
     message: string;
     event: NotificationEvent;
     dedupeKey: string;
+    actionUrl?: string;
+    actionLabel?: string;
   }): Promise<INotification> {
     return Notification.findOneAndUpdate(
       { dedupeKey: data.dedupeKey },

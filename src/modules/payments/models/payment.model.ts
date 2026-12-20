@@ -7,6 +7,7 @@ export enum PaymentProvider {
 export enum PaymentPurpose {
   INITIAL = "initial_contribution",
   RECURRING = "recurring_contribution",
+  CARD_UPDATE = "card_authorization_update",
 }
 
 export enum PaymentStatus {
@@ -57,7 +58,8 @@ const PaymentSchema = new Schema<IPayment>(
 
     reference: { type: String, required: true, unique: true, index: true },
 
-    providerReference: { type: String, unique: true },
+    // Reusable provider references are unique when present; most local attempts start without one.
+    providerReference: { type: String, unique: true, sparse: true },
 
     provider: {
       type: String,
@@ -96,5 +98,7 @@ const PaymentSchema = new Schema<IPayment>(
 );
 
 PaymentSchema.index({ plan: 1, purpose: 1, billingCycle: 1, createdAt: 1 });
+PaymentSchema.index({ purpose: 1, status: 1, updatedAt: -1 }, { name: "billing_status_updated" });
+PaymentSchema.index({ "metadata.manualReconciliationRequired": 1, updatedAt: -1 }, { name: "payment_manual_reconciliation" });
 
 export const Payment = mongoose.model<IPayment>("Payment", PaymentSchema);

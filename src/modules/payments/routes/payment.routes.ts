@@ -27,6 +27,12 @@ router.post(
   controller.initializeInitial,
 );
 router.post(
+  "/plans/:planId/payment-method/initialize",
+  authRequired,
+  paymentInitLimit,
+  controller.initializeCardAuthorizationUpdate,
+);
+router.post(
   "/verify/:reference",
   authRequired,
   paymentVerifyLimit,
