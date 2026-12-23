@@ -13,7 +13,11 @@ import {
 } from "../models/payment.model";
 import { ICardAuthorization } from "../models/card-authorization.model";
 import { BillingRepository } from "../repositories/billing.repository";
-import { PaystackService, PaystackTransactionData } from "./paystack.service";
+import {
+  PaystackApiError,
+  PaystackService,
+  PaystackTransactionData,
+} from "./paystack.service";
 import { nextAnchoredBillingDate } from "../../plans/services/date.service";
 
 const CLAIM_MS = 90_000;
@@ -74,6 +78,8 @@ export class BillingService {
               status: "failed",
               gateway_response:
                 "Reusable card authorization became unavailable before the charge was dispatched",
+              provider_error_code: "invalid_authorization",
+              provider_error_type: "authorization_error",
             });
           }
         } else {
@@ -104,24 +110,31 @@ export class BillingService {
         );
         return true;
       }
+      const requestedRetryDelay = Number(latest?.metadata?.retryAfterMs || 0);
+      const minimumRetryInterval = Math.max(
+        RETRY_INTERVAL_MS,
+        Number.isFinite(requestedRetryDelay) ? requestedRetryDelay : 0,
+      );
+
       if (
         latest &&
-        now.getTime() - latest.createdAt.getTime() < RETRY_INTERVAL_MS
+        now.getTime() - latest.createdAt.getTime() < minimumRetryInterval
       ) {
         await this.repository.updatePlan(plan._id, ownerToken, fencingVersion,
-          { billingRetryAt: new Date(latest.createdAt.getTime() + RETRY_INTERVAL_MS) });
+          { billingRetryAt: new Date(latest.createdAt.getTime() + minimumRetryInterval) });
         return true;
       }
 
       const authorization = await this.repository.findReusableAuthorization(plan.owner);
       if (!authorization) {
-        // Do not manufacture a payment failure or charge without a confirmed reusable card.
-        await this.repository.updatePlan(plan._id, ownerToken, fencingVersion,
-          { status: PlanStatus.PAYMENT_DUE, billingRetryAt: new Date(now.getTime() + RETRY_INTERVAL_MS) });
-        logger.warn(
-          { planId: plan._id.toString() },
-          "Due target has no reusable card authorization; customer action is required",
+        await this.recordAuthorizationFailure(
+          plan,
+          cycleKey,
+          attempts.length + 1,
+          "No active reusable card authorization is available.",
+          "invalid_authorization",
         );
+
         return true;
       }
       if (
@@ -133,13 +146,14 @@ export class BillingService {
           now,
         )
       ) {
-        await this.repository.deactivateAuthorization(authorization._id);
-        await this.repository.updatePlan(plan._id, ownerToken, fencingVersion,
-          { status: PlanStatus.PAYMENT_DUE, billingRetryAt: new Date(now.getTime() + RETRY_INTERVAL_MS) });
-        logger.warn(
-          { planId: plan._id.toString() },
-          "Saved card authorization is expired; customer must replace the card",
+        await this.recordAuthorizationFailure(
+          plan,
+          cycleKey,
+          attempts.length + 1,
+          "The saved card has expired.",
+          "expired_card",
         );
+
         return true;
       }
       // Validate configuration and ciphertext before creating an attempt row or marking a provider call as dispatched.
@@ -176,6 +190,44 @@ export class BillingService {
       // A stale worker can release only the exact lease it acquired; a takeover's version survives.
       await this.repository.releasePlanClaim(plan._id, ownerToken, fencingVersion);
     }
+  }
+
+  private async recordAuthorizationFailure(
+    plan: InstanceType<typeof Plan>,
+    cycleKey: string,
+    cycleAttempt: number,
+    gatewayResponse: string,
+    providerErrorCode: string,
+  ): Promise<void> {
+    const reference = `jh_rec_${uuidv4().replace(/-/g, "")}`;
+    const payment = await this.repository.createPayment({
+      owner: plan.owner,
+      plan: plan._id,
+      amount: plan.amount,
+      currency: plan.currency,
+      reference,
+      providerReference: reference,
+      provider: PaymentProvider.PAYSTACK,
+      purpose: PaymentPurpose.RECURRING,
+      status: PaymentStatus.PROCESSING,
+      billingCycle: cycleKey,
+      metadata: {
+        cycleAttempt,
+        scheduledFor: cycleKey,
+        billingMode: "charge_authorization",
+        providerChargeDispatched: false,
+      },
+    });
+
+    await this.applyProviderTransaction({
+      reference: payment.reference,
+      amount: payment.amount,
+      currency: payment.currency,
+      status: "failed",
+      gateway_response: gatewayResponse,
+      provider_error_code: providerErrorCode,
+      provider_error_type: "authorization_error",
+    });
   }
 
   private async reconcileAttempt(payment: IPayment): Promise<void> {
@@ -239,30 +291,60 @@ export class BillingService {
         },
       });
     } catch (error) {
-      if (error instanceof AppError && error.statusCode < 500) {
-        if (
-          /duplicate|already exists|reference.{0,30}(used|exists)|reference.{0,30}already/i.test(
-            error.message,
-          )
-        ) {
-          // The existing reference may already identify a Paystack-side transaction; verify again.
-          logger.warn(
-            { paymentId: payment._id.toString(), reference: payment.reference },
-            "Paystack rejected a repeated reference; leaving the attempt unresolved for verification",
-          );
-          return;
-        }
+      const duplicateReference =
+        error instanceof AppError &&
+        /duplicate|already exists|reference.{0,30}(used|exists)|reference.{0,30}already/i.test(
+          error.message,
+        );
+
+      if (duplicateReference) {
+        // The existing reference may already identify a Paystack-side transaction; verify again.
+        logger.warn(
+          { paymentId: payment._id.toString(), reference: payment.reference },
+          "Paystack rejected a repeated reference; leaving the attempt unresolved for verification",
+        );
+
+        return;
+      }
+
+      if (
+        error instanceof PaystackApiError &&
+        (["api_error", "validation_error"].includes(
+          String(error.provider.type || "").toLowerCase(),
+        ) ||
+          [401, 403, 429].includes(error.provider.httpStatus || -1) ||
+          (error.provider.httpStatus || 0) >= 500)
+      ) {
+        logger.error(
+          {
+            paymentId: payment._id.toString(),
+            reference: payment.reference,
+            providerErrorCode: error.provider.code,
+            providerErrorType: error.provider.type,
+          },
+          "Paystack rejected the charge request before card processing; leaving it unresolved for operational review",
+        );
+
+        return;
+      }
+
+      if (error instanceof PaystackApiError) {
         // A definitive provider rejection is a failed attempt and enters the bounded retry policy.
-        if (/authorization|expired|email address|card/i.test(error.message)) {
-          await this.repository.deactivateAuthorization(saved._id);
-        }
-        await this.applyProviderTransaction({
+        const providerFailure = error instanceof PaystackApiError
+          ? error.provider
+          : undefined;
+        const failureData: PaystackTransactionData = {
           reference: payment.reference,
           amount: payment.amount,
           currency: payment.currency,
           status: "failed",
-          gateway_response: error.message,
-        });
+          gateway_response: providerFailure?.message || error.message,
+          provider_error_code: providerFailure?.code,
+          provider_error_type: providerFailure?.type,
+          provider_error_meta: providerFailure?.meta,
+          provider_error_http_status: providerFailure?.httpStatus,
+        };
+        await this.applyProviderTransaction(failureData);
         return;
       }
       // Timeout/network errors may have reached Paystack. Leave PROCESSING and reconcile by ref.

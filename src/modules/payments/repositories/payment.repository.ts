@@ -467,9 +467,51 @@ export class PaymentRepository {
           status: PlanStatus.ACTIVE,
           coverageStatus: CoverageStatus.COVERED,
           lastPaymentAt: paymentDate,
+          billingRequiresCustomerAction: false,
           ...(nextPaymentDate ? { nextPaymentDate } : {}),
         },
-        $unset: { billingCycleExhausted: 1, billingCycleExhaustedFor: 1 },
+        $unset: {
+          billingCycleExhausted: 1,
+          billingCycleExhaustedFor: 1,
+          billingRetryAt: 1,
+        },
+      },
+      { session },
+    ).exec();
+  }
+
+  markPlanRequiresCustomerAction(id: Types.ObjectId, session: ClientSession) {
+    return Plan.updateOne(
+      { _id: id },
+      {
+        $set: {
+          billingRequiresCustomerAction: true,
+          status: PlanStatus.PAYMENT_DUE,
+        },
+        $unset: { billingRetryAt: 1 },
+      },
+      { session },
+    ).exec();
+  }
+
+  deactivateCardAuthorization(ownerId: Types.ObjectId, session: ClientSession) {
+    return CardAuthorization.updateOne(
+      { owner: ownerId, active: true },
+      { $set: { active: false } },
+      { session },
+    ).exec();
+  }
+
+  clearPlanRequiresCustomerAction(id: Types.ObjectId, session: ClientSession) {
+    return Plan.updateOne(
+      { _id: id },
+      {
+        $set: { billingRequiresCustomerAction: false },
+        $unset: {
+          billingRetryAt: 1,
+          billingCycleExhausted: 1,
+          billingCycleExhaustedFor: 1,
+        },
       },
       { session },
     ).exec();
@@ -590,24 +632,6 @@ export class PaymentRepository {
           expiresAt: 1, // Keep all processed/terminal events permanently for deduplication and audit trail
         },
       },
-    ).exec();
-  }
-
-  markProviderFailure(reference: string, failureMessage: string | undefined) {
-    const update = { $set: { status: PaymentStatus.FAILED, failureMessage, processedAt: new Date() } };
-    return Payment.findOne({ providerReference: reference }).select("_id").lean().then((providerPayment) => {
-      if (providerPayment) {
-        return Payment.updateOne({ _id: providerPayment._id, status: { $ne: PaymentStatus.SUCCESSFUL } }, update).exec();
-      }
-      return Payment.updateOne({ reference, status: { $ne: PaymentStatus.SUCCESSFUL } }, update).exec();
-    });
-  }
-
-  upsertFailedInvoicePayment(data: Partial<IPayment>) {
-    return Payment.findOneAndUpdate(
-      { providerReference: data.providerReference },
-      { $setOnInsert: data },
-      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
     ).exec();
   }
 

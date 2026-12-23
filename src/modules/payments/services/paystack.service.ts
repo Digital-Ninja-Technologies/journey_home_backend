@@ -13,6 +13,13 @@ export interface PaystackTransactionData {
   amount?: number;
   currency?: string;
   gateway_response?: string;
+  gateway_response_code?: string;
+  response_code?: string;
+  message?: string;
+  provider_error_code?: string;
+  provider_error_type?: string;
+  provider_error_meta?: Record<string, unknown>;
+  provider_error_http_status?: number;
   customer?: { email?: string; customer_code?: string };
   paid_at?: string;
   created_at?: string;
@@ -32,6 +39,24 @@ export interface PaystackTransactionData {
     bank?: string;
   };
   customer_code?: string;
+}
+
+export interface PaystackApiErrorDetails {
+  message?: string;
+  code?: string;
+  type?: string;
+  meta?: Record<string, unknown>;
+  httpStatus?: number;
+}
+
+export class PaystackApiError extends AppError {
+  constructor(
+    message: string,
+    statusCode: number,
+    readonly provider: PaystackApiErrorDetails,
+  ) {
+    super(message, statusCode);
+  }
 }
 
 export interface PaystackPlanData {
@@ -72,14 +97,46 @@ export class PaystackService {
 
   private async request<T>(
     operation: string,
-    call: () => Promise<{ data: { data: T; message?: string } }>,
+    call: () => Promise<{
+      data: {
+        status?: boolean;
+        data?: T;
+        message?: string;
+        code?: string;
+        type?: string;
+        meta?: Record<string, unknown>;
+      };
+    }>,
   ): Promise<T> {
     try {
-      return (await call()).data.data;
+      const response = (await call()).data;
+
+      if (response.status === false) {
+        throw new PaystackApiError(
+          response.message || `Paystack ${operation} was rejected.`,
+          400,
+          {
+            message: response.message,
+            code: response.code,
+            type: response.type || "api_error",
+            meta: response.meta,
+            httpStatus: 400,
+          },
+        );
+      }
+
+      return response.data as T;
     } catch (error) {
+      if (error instanceof PaystackApiError) {
+        throw error;
+      }
+
       const ax = error as AxiosError<{
         message?: string;
         errors?: Record<string, string[]>;
+        code?: string;
+        type?: string;
+        meta?: Record<string, unknown>;
       }>;
       const providerMessage =
         ax.response?.data?.message ||
@@ -94,11 +151,18 @@ export class PaystackService {
                 providerStatus >= 500
               ? 502
               : 400;
-        throw new AppError(
+        throw new PaystackApiError(
           providerMessage
             ? `Paystack ${operation} failed: ${providerMessage}`
             : `Paystack ${operation} failed (HTTP ${ax.response.status}).`,
           status,
+          {
+            message: providerMessage,
+            code: ax.response.data?.code,
+            type: ax.response.data?.type,
+            meta: ax.response.data?.meta,
+            httpStatus: ax.response.status,
+          },
         );
       }
       if (ax.code === "ECONNABORTED" || ax.code === "ETIMEDOUT")

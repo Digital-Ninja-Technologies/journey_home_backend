@@ -64,6 +64,7 @@ export class BillingRepository {
       {
         status: { $in: [PlanStatus.ACTIVE, PlanStatus.PAYMENT_DUE, PlanStatus.OVERDUE] },
         nextPaymentDate: { $lte: now },
+        billingRequiresCustomerAction: { $ne: true },
         $expr: { $ne: ["$billingCycleExhaustedFor", "$nextPaymentDate"] },
         $and: [
           { $or: [{ billingLeaseUntil: { $exists: false } }, { billingLeaseUntil: { $lte: now } }] },
@@ -146,10 +147,6 @@ export class BillingRepository {
     ).exec();
   }
 
-  deactivateAuthorization(id: Types.ObjectId) {
-    return CardAuthorization.updateOne({ _id: id }, { $set: { active: false } }).exec();
-  }
-
   saveReusableAuthorization(data: Partial<ICardAuthorization>) {
     return CardAuthorization.updateOne({ owner: data.owner }, { $set: data }, { upsert: true }).exec();
   }
@@ -157,11 +154,11 @@ export class BillingRepository {
   async listOperationalStatus(now: Date) {
     const [duePlans, claimedPlans, failedCharges, unresolvedCharges, unreconciledCharges] = await Promise.all([
       Plan.find({ status: { $in: [PlanStatus.ACTIVE, PlanStatus.PAYMENT_DUE, PlanStatus.OVERDUE] }, nextPaymentDate: { $lte: now } })
-        .select("_id owner nextPaymentDate billingRetryAt billingCycleExhaustedFor status").limit(100).lean(),
+        .select("_id owner nextPaymentDate billingRetryAt billingCycleExhaustedFor billingRequiresCustomerAction status").limit(100).lean(),
       Plan.find({ billingClaimToken: { $exists: true } })
         .select("_id nextPaymentDate billingLeaseUntil billingVersion status").limit(100).lean(),
       Payment.find({ purpose: PaymentPurpose.RECURRING, status: PaymentStatus.FAILED })
-        .sort({ updatedAt: -1 }).select("_id owner plan reference providerReference billingCycle amount currency failureMessage createdAt updatedAt").limit(50).lean(),
+        .sort({ updatedAt: -1 }).select("_id owner plan reference providerReference billingCycle amount currency failureCode failureMessage createdAt updatedAt metadata.failureCategory metadata.providerGatewayResponseCode metadata.providerProcessorResponseCode metadata.providerErrorCode metadata.providerErrorType metadata.providerErrorHttpStatus").limit(50).lean(),
       Payment.find({ purpose: PaymentPurpose.RECURRING, status: { $in: [PaymentStatus.PENDING, PaymentStatus.PROCESSING] } })
         .sort({ createdAt: 1 }).select("_id owner plan reference providerReference billingCycle amount currency status createdAt updatedAt metadata.dispatchStartedAt metadata.requiresCustomerAction").limit(100).lean(),
       Payment.find({ "metadata.manualReconciliationRequired": true })

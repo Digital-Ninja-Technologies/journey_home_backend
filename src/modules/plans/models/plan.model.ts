@@ -57,6 +57,7 @@ export interface IPlan extends Document {
   billingCycleExhausted?: string;
   billingRetryAt?: Date;
   billingCycleExhaustedFor?: Date;
+  billingRequiresCustomerAction?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -156,6 +157,7 @@ const PlanSchema = new Schema<IPlan>(
     billingCycleExhausted: { type: String },
     billingRetryAt: { type: Date },
     billingCycleExhaustedFor: { type: Date },
+    billingRequiresCustomerAction: { type: Boolean, default: false },
   },
   { timestamps: true },
 );
