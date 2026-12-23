@@ -59,7 +59,7 @@ const PaymentSchema = new Schema<IPayment>(
     reference: { type: String, required: true, unique: true, index: true },
 
     // Reusable provider references are unique when present; most local attempts start without one.
-    providerReference: { type: String, unique: true, sparse: true },
+    providerReference: { type: String, unique: true },
 
     provider: {
       type: String,

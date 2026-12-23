@@ -46,7 +46,7 @@ const SubscriptionSchema = new Schema<ISubscription>(
 
     provider: { type: String, enum: ["paystack"], default: "paystack" },
 
-    providerSubscriptionCode: { type: String, sparse: true, unique: true },
+    providerSubscriptionCode: { type: String, unique: true },
 
     providerCustomerCode: { type: String },
 
